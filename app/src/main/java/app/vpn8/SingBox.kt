@@ -103,6 +103,18 @@ object SingBox {
         platform = null
     }
 
+    /** Iranian sites: direct, no fragmentation. */
+    private val IRAN_DIRECT = listOf(
+        "ir", "aparat.com", "digikala.com", "filimo.com", "telewebion.com", "eitaa.com", "bale.ai",
+    )
+
+    /** Sites that open fast direct with a fragmented ClientHello (SNI filtering only, no IP block). */
+    private val FAST_DIRECT = listOf(
+        "youtube.com", "youtu.be", "youtube-nocookie.com", "ytimg.com", "googlevideo.com",
+        "ggpht.com", "googleusercontent.com", "youtubei.googleapis.com", "gstatic.com",
+        "google.com", "googleapis.com",
+    )
+
     /** sing-box configuration for one session. [dns] is the resolver reached through the proxy over TCP. */
     fun buildConfig(s: Settings, port: Int, v6: Boolean, dns: String): String {
         val addresses = JSONArray().put("198.18.0.1/32")
@@ -115,6 +127,14 @@ object SingBox {
         // backing off for a while. Tor has no UDP at all, so all other UDP is refused there too.
         rules.put(JSONObject().put("network", "udp").put("port", 443).put("action", "reject"))
         if (s.route.usesTor) rules.put(JSONObject().put("network", "udp").put("action", "reject"))
+        // Plain Aether (WARP) route only: Iranian sites go straight out, and YouTube/Google video
+        // hosts go straight out with the TLS ClientHello fragmented (fast, no tunnel hop). Every
+        // other name falls through to the Aether proxy. Names come from the sniffed TLS SNI.
+        if (s.route == Route.AETHER) {
+            rules.put(JSONObject().put("domain_suffix", JSONArray(IRAN_DIRECT)).put("action", "route").put("outbound", "direct"))
+            rules.put(JSONObject().put("domain_suffix", JSONArray(FAST_DIRECT)).put("action", "route-options").put("tls_fragment", true))
+            rules.put(JSONObject().put("domain_suffix", JSONArray(FAST_DIRECT)).put("action", "route").put("outbound", "direct"))
+        }
         val root = JSONObject()
             .put("log", JSONObject().put("level", "warn"))
             .put(
@@ -142,7 +162,7 @@ object SingBox {
                 JSONArray()
                     .put(
                         JSONObject().put("type", "socks").put("tag", "proxy")
-                            .put("server", "127.0.0.1").put("server_port", port).put("version", "5")
+                            .put("server", LocalHost.host).put("server_port", port).put("version", "5")
                     )
                     .put(JSONObject().put("type", "direct").put("tag", "direct"))
             )
