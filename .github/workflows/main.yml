@@ -8,23 +8,31 @@ on:
     inputs:
       aether_repo:
         description: "Aether repository (use your own fork if you changed the core)"
-        default: "CluvexStudio/Aether"
+        default: "clubapp8/Aether"
       aether_ref:
         description: "Aether tag, branch or full commit hash"
-        default: "v2.4.0"
+        default: "main"
       singbox_ref:
         description: "sing-box tag (the libbox library is built from it)"
         default: "v1.13.21"
+      fxcore_repo:
+        description: "Firefox VPN core repository"
+        default: "armanlife/arman-vpn-client"
+      fxcore_ref:
+        description: "Firefox VPN core tag, branch or full commit hash"
+        default: "984fcea2a2380bb9f591a52d60accb70f5726a7d"
 
 permissions:
   contents: write
 
 env:
   # Upstream refs. Change them here if you want other versions.
-  AETHER_REPO: ${{ inputs.aether_repo || 'CluvexStudio/Aether' }}
-  AETHER_REF: ${{ inputs.aether_ref || 'v2.4.0' }}
+  AETHER_REPO: ${{ inputs.aether_repo || 'clubapp8/Aether' }}
+  AETHER_REF: ${{ inputs.aether_ref || 'main' }}
   HEV_REF: 2.19.0
   SINGBOX_REF: ${{ inputs.singbox_ref || 'v1.13.21' }}
+  FXCORE_REPO: ${{ inputs.fxcore_repo || 'armanlife/arman-vpn-client' }}
+  FXCORE_REF: ${{ inputs.fxcore_ref || '984fcea2a2380bb9f591a52d60accb70f5726a7d' }}
 
 jobs:
   native:
@@ -84,7 +92,7 @@ jobs:
         run: |
           under=$(echo "${{ matrix.target }}" | tr '-' '_')
           export "BORING_BSSL_RUST_CPPLIB_${under}=static:-bundle=c++"
-          cargo ndk -t ${{ matrix.abi }} --platform 26 build --release --features tor
+          cargo ndk -t ${{ matrix.abi }} --platform 21 build --release --features tor
           bin="target/${{ matrix.target }}/release/aether"
           needed=$(readelf -d "$bin" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
           echo "aether NEEDED: $needed"
@@ -103,7 +111,7 @@ jobs:
             APP_BUILD_SCRIPT="$PWD/Android.mk" \
             NDK_APPLICATION_MK="$PWD/Application.mk" \
             APP_ABI=${{ matrix.abi }} \
-            APP_PLATFORM=android-26 \
+            APP_PLATFORM=android-21 \
             NDK_LIBS_OUT="$PWD/libs" \
             NDK_OUT="$PWD/obj" \
             -j"$(nproc)"
@@ -122,6 +130,60 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: native-${{ matrix.abi }}
+          path: stage/jni
+          if-no-files-found: error
+
+  fxcore:
+    name: Firefox VPN core (${{ matrix.abi }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { abi: arm64-v8a,   goarch: arm64, goarm: "" }
+          - { abi: armeabi-v7a, goarch: arm,   goarm: "7" }
+          - { abi: x86_64,      goarch: amd64, goarm: "" }
+    steps:
+      - name: Checkout (this repo)
+        uses: actions/checkout@v4
+
+      - name: Checkout the Firefox VPN core source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.FXCORE_REPO }}
+          ref: ${{ env.FXCORE_REF }}
+          path: fx-src
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: fx-src/core/go.mod
+          cache: false
+
+      # The core keeps its packages under internal/, so the runner is built inside its module.
+      - name: Add the 8 VPN runner
+        run: |
+          mkdir -p fx-src/core/cmd/fxcore
+          cp fxcore/main.go fxcore/extra-roots.pem fx-src/core/cmd/fxcore/
+
+      # A static Linux binary, shipped as lib*.so and run from nativeLibraryDir like Psiphon and Lyrebird.
+      - name: Build libfxcore.so
+        working-directory: fx-src/core
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+          GOARM: ${{ matrix.goarm }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/stage/jni/${{ matrix.abi }}"
+          go build -trimpath \
+            -ldflags "-s -w -buildid= -X github.com/armanlife/arman-vpn-client/core/internal/version.Current=1.0.22" \
+            -o "$GITHUB_WORKSPACE/stage/jni/${{ matrix.abi }}/libfxcore.so" ./cmd/fxcore
+          ls -l "$GITHUB_WORKSPACE/stage/jni/${{ matrix.abi }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fxcore-${{ matrix.abi }}
           path: stage/jni
           if-no-files-found: error
 
@@ -169,7 +231,7 @@ jobs:
           gomobile bind -v \
             -o libbox.aar \
             -target android/arm,android/arm64 \
-            -androidapi 23 \
+            -androidapi 21 \
             -javapkg=io.nekohasekai \
             -libname=box \
             -trimpath -buildvcs=false \
@@ -186,7 +248,7 @@ jobs:
 
   apk:
     name: Build APKs
-    needs: [native, libbox]
+    needs: [native, fxcore, libbox]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -198,7 +260,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: native-*
+          pattern: "{native,fxcore}-*"
           path: app/src/main/jniLibs
           merge-multiple: true
 
@@ -222,7 +284,8 @@ jobs:
             echo "$KS" | base64 -d > "$RUNNER_TEMP/release.jks"
             echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
           else
-            echo "No KEYSTORE_BASE64 secret: signing with the debug key."
+            echo "::error::KEYSTORE_BASE64 secret is missing. Refusing to build with a random debug key, because APKs signed that way cannot update an installed 8 VPN (App not installed). Add KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS and KEY_PASSWORD in Settings > Secrets and variables > Actions."
+            exit 1
           fi
 
       - name: Assemble release APKs
@@ -237,14 +300,14 @@ jobs:
           mkdir -p out
           cd app/build/outputs/apk/release
           ls -l
-          cp *armeabi-v7a*.apk ../../../../../out/8VPN-armeabi-v7a.apk
-          cp *arm64-v8a*.apk   ../../../../../out/8VPN-arm64-v8a.apk
-          cp *universal*.apk   ../../../../../out/8VPN-universal.apk
+          cp *armeabi-v7a*.apk ../../../../../out/8VPN-old-android-armeabi-v7a.apk
+          cp *arm64-v8a*.apk   ../../../../../out/8VPN-old-android-arm64-v8a.apk
+          cp *universal*.apk   ../../../../../out/8VPN-old-android-universal.apk
           ls -l ../../../../../out
 
       - uses: actions/upload-artifact@v4
         with:
-          name: 8VPN-apks
+          name: 8VPN-old-android-apks
           path: out/*.apk
           if-no-files-found: error
 
