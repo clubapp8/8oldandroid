@@ -78,7 +78,6 @@ import kotlinx.coroutines.withContext
 
 private fun up(f: (Settings) -> Settings) = SettingsStore.update(f)
 
-private var askedBattery = false
 
 private fun fmtRate(b: Long): String = when {
     b < 0 -> "—"
@@ -88,7 +87,7 @@ private fun fmtRate(b: Long): String = when {
 }
 
 @Composable
-fun HomeScreen(openSettings: () -> Unit, openLogs: () -> Unit) {
+fun HomeScreen(openSettings: () -> Unit, openLogs: () -> Unit, openFxAccount: () -> Unit) {
     val ctx = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val s by SettingsStore.flow.collectAsStateWithLifecycle()
@@ -103,41 +102,34 @@ fun HomeScreen(openSettings: () -> Unit, openLogs: () -> Unit) {
 
     val idle = st.phase == Phase.IDLE
     val scope = rememberCoroutineScope()
+    val paused by Engine.paused.collectAsStateWithLifecycle()
     var testing by remember { mutableStateOf(false) }
-    var showBattery by remember { mutableStateOf(false) }
-    var testResult by remember { mutableStateOf<String?>(null) }
-    val failedText = stringResource(R.string.ping_failed)
-    val ctxRes = LocalContext.current
+    val fxHas by Fx.hasAccount.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) { Fx.refresh(ctx) }
 
+    // The result goes into the Ping box of the stats card above; no separate text next to the button.
     fun runPing() {
-        if (testing) return
+        if (testing || st.phase != Phase.CONNECTED) return
         testing = true
-        testResult = null
-        // Only meaningful through the tunnel: with the VPN off there is nothing to measure.
-        if (st.phase != Phase.CONNECTED) { testing = false; return }
         val port = ArgBuilder.exitPort(s)
         scope.launch {
             val ms: Long? = withContext(Dispatchers.IO) {
                 Socks.httpGet(port, "cp.cloudflare.com", "/generate_204", 8000)?.first
             }
             if (ms != null) Engine.pingMs.value = ms.toInt()
-            testResult = ms?.let { ctxRes.getString(R.string.ms_fmt, it.toInt()) } ?: failedText
             testing = false
         }
     }
-    LaunchedEffect(st.phase) { if (st.phase != Phase.CONNECTED) testResult = null }
     val vpnLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
         if (r.resultCode == Activity.RESULT_OK) TunnelService.start(ctx)
     }
 
     fun toggle() {
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-        if (idle) {
-            val pm = ctx.getSystemService(android.os.PowerManager::class.java)
-            if (!askedBattery && !pm.isIgnoringBatteryOptimizations(ctx.packageName)) {
-                showBattery = true
-                return
-            }
+        if (idle && s.route.usesFirefox && !fxHas) {
+            // Firefox VPN needs a Firefox Account: send the person to sign in or create one.
+            openFxAccount()
+        } else if (idle) {
             val i = if (s.vpnMode) VpnService.prepare(ctx) else null
             if (i != null) vpnLauncher.launch(i) else TunnelService.start(ctx)
         } else if (st.phase != Phase.STOPPING) {
@@ -145,54 +137,26 @@ fun HomeScreen(openSettings: () -> Unit, openLogs: () -> Unit) {
         }
     }
 
-    if (showBattery) {
-        AlertDialog(
-            onDismissRequest = { showBattery = false },
-            shape = RoundedCornerShape(28.dp),
-            containerColor = MaterialTheme.colorScheme.surfaceContainer,
-            title = { Text(stringResource(R.string.battery_title)) },
-            text = { Text(stringResource(R.string.battery_text)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    showBattery = false
-                    runCatching {
-                        ctx.startActivity(
-                            android.content.Intent(
-                                android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                android.net.Uri.parse("package:" + ctx.packageName)
-                            )
-                        )
-                    }
-                }) { Text(stringResource(R.string.battery_allow)) }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    showBattery = false
-                    askedBattery = true
-                    toggle()
-                }) { Text(stringResource(R.string.battery_skip)) }
-            }
-        )
-    }
-
     val c = MaterialTheme.colorScheme
     val x = LocalExtra.current
     val title = when (st.phase) {
         Phase.IDLE -> R.string.disconnected
         Phase.CONNECTING -> R.string.connecting
-        Phase.CONNECTED -> R.string.connected
+        Phase.CONNECTED -> if (paused) R.string.vpn_paused else R.string.connected
         Phase.RECONNECTING -> R.string.reconnecting
         Phase.STOPPING -> R.string.stopping
-        Phase.PAUSED -> R.string.paused
     }
     val statusColor = when (st.phase) {
-        Phase.CONNECTED -> x.a
+        Phase.CONNECTED -> if (paused) x.busy else x.a
         Phase.IDLE -> c.onSurfaceVariant
         else -> x.busy
     }
     val live = st.phase == Phase.CONNECTED
 
     var panelOpen by remember { mutableStateOf(false) }
+    // Connected: the core tabs are locked, but the Firefox tab still opens the account button.
+    var fxPeek by remember { mutableStateOf(false) }
+    LaunchedEffect(idle) { if (idle) fxPeek = false }
     val panelShown = panelOpen && idle
 
     Column(
@@ -224,8 +188,8 @@ fun HomeScreen(openSettings: () -> Unit, openLogs: () -> Unit) {
             Spacer(Modifier.width(8.dp))
             Text(stringResource(title), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = statusColor)
             // Country flag of the exit IP, shown next to "Connected" (like the Windows app).
-            val flagCc = if (live) exitCc ?: s.psiphonRegion.takeIf { s.route.usesPsiphon && it.length == 2 } else null
-            if (live && s.route.family == Family.TOR) {
+            val flagCc = if (live && !paused) exitCc ?: s.psiphonRegion.takeIf { s.route.usesPsiphon && it.length == 2 } else null
+            if (live && !paused && s.route.family == Family.TOR) {
                 // Tor: the exit changes all the time, so show the same "auto" globe as the region picker.
                 Spacer(Modifier.width(8.dp))
                 Text("\uD83C\uDF10", style = MaterialTheme.typography.titleMedium)
@@ -242,15 +206,19 @@ fun HomeScreen(openSettings: () -> Unit, openLogs: () -> Unit) {
             Text(st.error!!, style = MaterialTheme.typography.bodySmall, color = c.error, textAlign = TextAlign.Center)
         } else if (idle) {
             Text(stringResource(R.string.tap_to_connect), style = MaterialTheme.typography.bodyMedium, color = c.onSurfaceVariant)
+        } else if (live && paused) {
+            Text(stringResource(R.string.paused_hint), style = MaterialTheme.typography.bodyMedium, color = c.onSurfaceVariant, textAlign = TextAlign.Center)
         } else if (live) {
             Text(
                 s.activeLabel() + (exit?.let { "  ·  $it" } ?: ""),
                 style = MaterialTheme.typography.bodyMedium, color = c.onSurfaceVariant, textAlign = TextAlign.Center
             )
-        } else if (st.phase == Phase.PAUSED) {
+        }
+        val fxQuota by Engine.fxQuota.collectAsStateWithLifecycle()
+        if (live && s.route.usesFirefox && fxQuota != null) {
             Text(
-                stringResource(R.string.paused_hint),
-                style = MaterialTheme.typography.bodyMedium, color = c.onSurfaceVariant, textAlign = TextAlign.Center
+                stringResource(R.string.fx_data_left, fxQuota!!), style = MaterialTheme.typography.bodySmall,
+                color = c.onSurfaceVariant, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 4.dp)
             )
         }
         val reason by Engine.lastReason.collectAsStateWithLifecycle()
@@ -259,22 +227,6 @@ fun HomeScreen(openSettings: () -> Unit, openLogs: () -> Unit) {
                 stringResource(R.string.last_drop, it), style = MaterialTheme.typography.bodySmall,
                 color = c.onSurfaceVariant, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 4.dp)
             )
-        }
-
-        // ---- Stop / Start: closes or raises only the VPN interface, the connection itself stays up
-        if (s.vpnMode && (live || st.phase == Phase.PAUSED)) {
-            Spacer(Modifier.height(12.dp))
-            if (live) {
-                TonalPill(Ico.STOP, stringResource(R.string.pause_action)) {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    TunnelService.pause(ctx)
-                }
-            } else {
-                TonalPill(Ico.PLAY, stringResource(R.string.resume_action)) {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    TunnelService.resume(ctx)
-                }
-            }
         }
 
         // ---- Stats
@@ -292,7 +244,7 @@ fun HomeScreen(openSettings: () -> Unit, openLogs: () -> Unit) {
             AppCard {
                 Text(
                     stringResource(R.string.proxy_info, "127.0.0.1:${s.socksPort}") +
-                        if (s.httpEnabled) "   " + stringResource(R.string.http_info, "127.0.0.1:${s.httpPort}") else "",
+                        if (s.httpActive) "   " + stringResource(R.string.http_info, "127.0.0.1:${if (s.route.usesFirefox) s.socksPort else s.httpPort}") else "",
                     modifier = Modifier.padding(14.dp), style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace
                 )
             }
@@ -302,12 +254,29 @@ fun HomeScreen(openSettings: () -> Unit, openLogs: () -> Unit) {
         if (live) {
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                TonalPill(Ico.BOLT, if (testing) stringResource(R.string.ping_testing) else stringResource(R.string.ping_test), enabled = !testing) { runPing() }
+                TonalPill(Ico.BOLT, if (testing) stringResource(R.string.ping_testing) else stringResource(R.string.ping_test), enabled = !testing && !paused) { runPing() }
+                // Start / Stop: Stop switches the VPN interface off but keeps the core running,
+                // so Start brings the VPN back at once (handy for banking apps that dislike VPNs).
+                if (s.vpnMode) {
+                    TonalPill(
+                        if (paused) Ico.PLAY else Ico.PAUSE,
+                        stringResource(if (paused) R.string.vpn_start else R.string.vpn_stop),
+                        danger = !paused
+                    ) {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        if (paused) TunnelService.resume(ctx) else TunnelService.pause(ctx)
+                    }
+                }
                 if (s.route.family == Family.AETHER) {
                     TonalPill(Ico.REFRESH, stringResource(R.string.rescan)) { TunnelService.rescan(ctx) }
                 }
-                testResult?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = c.onSurfaceVariant) }
             }
+        }
+
+        // ---- Firefox needs an account: say so, with the sign-up links
+        if (s.route.usesFirefox && !fxHas) {
+            Spacer(Modifier.height(14.dp))
+            FxNoAccountCard(openFxAccount)
         }
 
         // ---- Connection setup: mode, core, collapsible options
@@ -315,22 +284,25 @@ fun HomeScreen(openSettings: () -> Unit, openLogs: () -> Unit) {
         AppCard(Modifier.animateContentSize()) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Segmented(
-                    listOf(true to stringResource(R.string.mode_vpn), false to stringResource(R.string.mode_proxy)),
-                    s.vpnMode, idle
-                ) { v -> if (s.vpnMode != v) up { it.copy(vpnMode = v) } }
-                Segmented(
                     listOf(
                         Family.AETHER to stringResource(R.string.core_aether),
                         Family.PSIPHON to stringResource(R.string.core_psiphon),
-                        Family.TOR to stringResource(R.string.core_tor)
+                        Family.TOR to stringResource(R.string.core_tor),
+                        Family.FIREFOX to stringResource(R.string.core_firefox)
                     ),
-                    s.route.family, idle
+                    if (!idle && fxPeek) Family.FIREFOX else s.route.family, idle,
+                    // While connected only two tabs work: Firefox (shows the account button) and the
+                    // route that is connected right now (leaves the Firefox view again).
+                    alwaysEnabled = setOf(Family.FIREFOX, s.route.family)
                 ) { fam ->
-                    if (s.route.family != fam) up {
-                        it.copy(route = when (fam) { Family.AETHER -> Route.AETHER; Family.PSIPHON -> Route.PSIPHON_ONLY; Family.TOR -> Route.TOR_ONLY })
+                    if (!idle) {
+                        if (fam == Family.FIREFOX && s.route.family != Family.FIREFOX) fxPeek = !fxPeek
+                        else if (fam == s.route.family) fxPeek = false
+                    } else if (s.route.family != fam) up {
+                        it.copy(route = when (fam) { Family.AETHER -> Route.AETHER; Family.PSIPHON -> Route.PSIPHON_ONLY; Family.TOR -> Route.TOR_ONLY; Family.FIREFOX -> Route.FIREFOX })
                     }
                 }
-                val summary = stringResource(if (s.vpnMode) R.string.mode_vpn else R.string.mode_proxy) + "  ·  " + s.activeLabel()
+                val summary = s.activeLabel()
                 val chevron by animateFloatAsState(if (panelShown) 180f else 0f, label = "chev")
                 Row(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(c.surfaceContainerHigh)
@@ -345,9 +317,13 @@ fun HomeScreen(openSettings: () -> Unit, openLogs: () -> Unit) {
                     else Icon8(Ico.CHEVRON, c.onSurfaceVariant, 20.dp, Modifier.rotate(chevron))
                 }
                 if (!idle) Hint(stringResource(R.string.locked_hint))
+                // Connected: the options above are locked, but adding a Firefox account must stay possible
+                // (Mozilla is filtered on many networks, so the account is made while another core is on).
+                // It shows when Firefox is the route, or when the person taps the Firefox tab.
+                if (!idle && (s.route.usesFirefox || fxPeek)) FxAccountRow(openFxAccount)
                 if (panelShown) {
                     Column(Modifier.padding(horizontal = 2.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        FamilyPanel(s.route.family, s, idle)
+                        FamilyPanel(s.route.family, s, idle, openFxAccount)
                     }
                 }
             }
@@ -362,6 +338,11 @@ fun HomeScreen(openSettings: () -> Unit, openLogs: () -> Unit) {
                     }
                 }
             }
+        }
+        // Addresses for other devices (hotspot / USB / Wi-Fi), shown as soon as sharing is on, at the bottom under the log
+        if (s.socksShare || s.httpShare || s.shareAll) {
+            Spacer(Modifier.height(12.dp))
+            ShareBox(s, st.phase)
         }
         Spacer(Modifier.height(24.dp))
     }
@@ -385,18 +366,24 @@ private fun Stat(ico: Ico, label: String, value: String, modifier: Modifier = Mo
 }
 
 @Composable
-private fun FamilyPanel(fam: Family, s: Settings, enabled: Boolean) {
+private fun FamilyPanel(fam: Family, s: Settings, enabled: Boolean, openFxAccount: () -> Unit) {
     var regionDialog by remember { mutableStateOf(false) }
     when (fam) {
         Family.AETHER -> {
             Field(stringResource(R.string.route)) {
                 Chips(
-                    listOf(Route.AETHER to "Aether", Route.AETHER_PSIPHON to "Aether → Psiphon", Route.AETHER_TOR to "Aether → Tor"),
+                    listOf(Route.AETHER to "Aether", Route.AETHER_PSIPHON to "Aether → Psiphon", Route.AETHER_TOR to "Aether → Tor", Route.AETHER_FIREFOX to "Aether → Firefox"),
                     s.route, enabled
                 ) { v -> up { it.copy(route = v) } }
             }
             // The Psiphon region belongs to the route choice, so it opens right under it.
             if (s.route == Route.AETHER_PSIPHON) RegionButton(s, enabled) { regionDialog = true }
+            if (s.route == Route.AETHER_TOR) TorBridgePanel(s, enabled)
+            // Firefox as the exit: the server choice (Auto / Fast / a country) and the account.
+            if (s.route == Route.AETHER_FIREFOX) {
+                FxServerFields(s, enabled)
+                FxAccountRow(openFxAccount)
+            }
             Field(stringResource(R.string.protocol)) {
                 Chips(Protocol.values().map { it to it.label }, s.protocol, enabled) { v -> up { it.copy(protocol = v) } }
             }
@@ -425,19 +412,31 @@ private fun FamilyPanel(fam: Family, s: Settings, enabled: Boolean) {
                     s.route, enabled
                 ) { v -> up { it.copy(route = v) } }
             }
-            Field(stringResource(R.string.bridges)) {
-                Chips(
-                    listOf(
-                        "auto" to stringResource(R.string.bridges_auto),
-                        "always" to stringResource(R.string.bridges_always),
-                        "never" to stringResource(R.string.bridges_never)
-                    ),
-                    s.torBridges, enabled
-                ) { v -> up { it.copy(torBridges = v) } }
-            }
+            TorBridgePanel(s, enabled)
+        }
+        Family.FIREFOX -> {
+            FxServerFields(s, enabled)
+            FxAccountRow(openFxAccount)
         }
     }
     if (regionDialog) RegionDialog(s.psiphonRegion, onPick = { cc -> up { it.copy(psiphonRegion = cc) }; regionDialog = false }) { regionDialog = false }
+}
+
+/** Tor bridge choice on the Home screen, including custom bridges and the button for the Telegram bridge bot. */
+@Composable
+private fun TorBridgePanel(s: Settings, enabled: Boolean) {
+    Field(stringResource(R.string.bridges)) {
+        Chips(
+            listOf(
+                "auto" to stringResource(R.string.bridges_auto),
+                "always" to stringResource(R.string.bridges_always),
+                "never" to stringResource(R.string.bridges_never),
+                "custom" to stringResource(R.string.bridges_custom)
+            ),
+            s.torBridges, enabled
+        ) { v -> up { it.copy(torBridges = v) } }
+    }
+    if (s.torBridges == "custom") BridgeEditor(s, enabled)
 }
 
 @Composable

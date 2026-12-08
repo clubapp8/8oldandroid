@@ -103,17 +103,20 @@ object SingBox {
         platform = null
     }
 
-    /** Iranian sites: direct, no fragmentation. */
-    private val IRAN_DIRECT = listOf(
-        "ir", "aparat.com", "digikala.com", "filimo.com", "telewebion.com", "eitaa.com", "bale.ai",
-    )
-
-    /** Sites that open fast direct with a fragmented ClientHello (SNI filtering only, no IP block). */
-    private val FAST_DIRECT = listOf(
-        "youtube.com", "youtu.be", "youtube-nocookie.com", "ytimg.com", "googlevideo.com",
-        "ggpht.com", "googleusercontent.com", "youtubei.googleapis.com", "gstatic.com",
-        "google.com", "googleapis.com",
-    )
+    /**
+     * The resolver sing-box asks through the proxy. Aether, Psiphon and Tor carry any TCP port, so
+     * plain DNS over TCP works. Mozilla's proxy only connects to the web ports (80, 443, 8080, 8443),
+     * so for Firefox VPN the names are resolved over HTTPS (port 443) instead.
+     */
+    private fun dnsServer(s: Settings, dns: String): JSONObject {
+        if (!s.route.usesFirefox) {
+            return JSONObject().put("type", "tcp").put("tag", "remote").put("server", dns).put("detour", "proxy")
+        }
+        // Public resolvers that answer DoH on their IP address; anything else falls back to Cloudflare.
+        val dohByIp = setOf("1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112")
+        return JSONObject().put("type", "https").put("tag", "remote")
+            .put("server", if (dns in dohByIp) dns else "1.1.1.1").put("detour", "proxy")
+    }
 
     /** sing-box configuration for one session. [dns] is the resolver reached through the proxy over TCP. */
     fun buildConfig(s: Settings, port: Int, v6: Boolean, dns: String): String {
@@ -127,14 +130,6 @@ object SingBox {
         // backing off for a while. Tor has no UDP at all, so all other UDP is refused there too.
         rules.put(JSONObject().put("network", "udp").put("port", 443).put("action", "reject"))
         if (s.route.usesTor) rules.put(JSONObject().put("network", "udp").put("action", "reject"))
-        // Plain Aether (WARP) route only: Iranian sites go straight out, and YouTube/Google video
-        // hosts go straight out with the TLS ClientHello fragmented (fast, no tunnel hop). Every
-        // other name falls through to the Aether proxy. Names come from the sniffed TLS SNI.
-        if (s.route == Route.AETHER) {
-            rules.put(JSONObject().put("domain_suffix", JSONArray(IRAN_DIRECT)).put("action", "route").put("outbound", "direct"))
-            rules.put(JSONObject().put("domain_suffix", JSONArray(FAST_DIRECT)).put("action", "route-options").put("tls_fragment", true))
-            rules.put(JSONObject().put("domain_suffix", JSONArray(FAST_DIRECT)).put("action", "route").put("outbound", "direct"))
-        }
         val root = JSONObject()
             .put("log", JSONObject().put("level", "warn"))
             .put(
@@ -142,10 +137,7 @@ object SingBox {
                 JSONObject()
                     .put(
                         "servers",
-                        JSONArray().put(
-                            JSONObject().put("type", "tcp").put("tag", "remote")
-                                .put("server", dns).put("detour", "proxy")
-                        )
+                        JSONArray().put(dnsServer(s, dns))
                     )
                     .put("strategy", if (v6) "prefer_ipv4" else "ipv4_only")
             )
@@ -185,7 +177,7 @@ object SingBox {
         private val tun: ParcelFileDescriptor,
         private val protectFd: (Int) -> Boolean,
     ) : PlatformInterface {
-        private val cm = ctx.getSystemService(ConnectivityManager::class.java)
+        private val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         private var callback: ConnectivityManager.NetworkCallback? = null
 
         fun release() {
@@ -224,7 +216,7 @@ object SingBox {
                 }
             }
             callback = cb
-            runCatching { cm.registerDefaultNetworkCallback(cb) }
+            runCatching { Compat.registerDefault(cm, cb) }
         }
 
         private fun report(network: Network, listener: InterfaceUpdateListener) {

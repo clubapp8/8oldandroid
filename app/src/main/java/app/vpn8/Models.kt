@@ -10,18 +10,23 @@ const val PSIPHON_PORT = 1821
 const val DEFAULT_MAX_TRIES = 3
 const val DEFAULT_RETRY_DELAY_MS = 1000
 
-enum class Family { AETHER, PSIPHON, TOR }
+enum class Family { AETHER, PSIPHON, TOR, FIREFOX }
 
 enum class Route(val family: Family) {
     AETHER(Family.AETHER),
     AETHER_PSIPHON(Family.AETHER),
     AETHER_TOR(Family.AETHER),
+    /** Aether first, Firefox VPN as the exit: Mozilla is reached through Aether. */
+    AETHER_FIREFOX(Family.AETHER),
     PSIPHON_ONLY(Family.PSIPHON),
     PSIPHON_REVERSE(Family.PSIPHON),
     TOR_ONLY(Family.TOR),
-    TOR_REVERSE(Family.TOR);
+    TOR_REVERSE(Family.TOR),
+    /** Firefox VPN (Mozilla's servers): its own core, never chained with another one. */
+    FIREFOX(Family.FIREFOX);
 
     val usesPsiphon get() = this == AETHER_PSIPHON || this == PSIPHON_ONLY || this == PSIPHON_REVERSE
+    val usesFirefox get() = this == FIREFOX || this == AETHER_FIREFOX
     val usesTor get() = this == AETHER_TOR || this == TOR_ONLY || this == TOR_REVERSE
     val noWarp get() = this == PSIPHON_ONLY || this == TOR_ONLY
     val reverse get() = this == PSIPHON_REVERSE || this == TOR_REVERSE
@@ -69,12 +74,66 @@ data class Settings(
     val psiphonRegion: String = "",
     val psiphonMode: String = "auto",
     val torBridges: String = "auto",
+    val torCustomBridges: String = "",
     val socksPort: Int = 1819,
     val httpEnabled: Boolean = false,
     val httpPort: Int = 1822,
+    val socksShare: Boolean = false, // SOCKS5 listens on socksHost (hotspot / USB tethering) instead of 127.0.0.1 only
+    val socksHost: String = "0.0.0.0",
+    val httpShare: Boolean = false,  // HTTP proxy listens on httpHost instead of 127.0.0.1 only
+    val httpHost: String = "0.0.0.0",
+    val shareAll: Boolean = false,   // one address + port (SOCKS5 and HTTP together) carrying the final output of the current mode
+    val shareAllHost: String = "0.0.0.0",
+    val shareAllPort: Int = 1830,
     val splitMode: String = "off",
     val splitApps: Set<String> = emptySet(),
+    // Firefox VPN
+    val fxMode: String = "auto",       // "auto" (Mozilla's recommended server), "fast" (lowest delay) or "pick" (a country)
+    val fxCountry: String = "",        // country code, used when fxMode is "pick"
+    val fxTransport: String = "h2",    // "h2" (HTTP/2) or "h3" (HTTP/3, QUIC)
+    val fxIpVersion: String = "auto",  // IP version used to reach Mozilla: auto, ipv4 or ipv6
+    val fxFallback: Boolean = true,    // Firefox alone cannot reach Mozilla: try again through Aether
+    val sniMode: String = "custom",    // MASQUE server name: "auto" (core picks the best), "base" (www.cloudflare.com) or "custom"
+    val sniList: String = "chatgpt.com", // custom mode: any number of names, one per line (or comma separated)
+    val fxPingFails: Int = 5,          // Firefox routes only: failed probes in a row before the link counts as dead
+    val fxAlertPercent: Int = 90,      // alert when an account has used this share of its data (0 = alerts off)
 )
+
+private fun Settings.fxModeLabel(): String = when (fxMode) {
+    "fast" -> "Fast"
+    "pick" -> fxCountry.trim().uppercase().ifEmpty { "Auto" }
+    else -> "Auto"
+}
+
+/** Internal SOCKS5 port of Aether when it feeds the Firefox core (Aether → Firefox). Loopback only. */
+const val AETHER_FX_PORT = 1823
+
+/** What the Firefox core's -country flag gets: "" = recommended, "fastest", or a country code. */
+fun Settings.fxCountryArg(): String = when (fxMode) {
+    "fast" -> "fastest"
+    "pick" -> fxCountry.trim().uppercase().takeIf { it.length == 2 } ?: ""
+    else -> ""
+}
+
+/** Listen-address helpers for the proxy sharing options. */
+object Hosts {
+    fun valid(v: String): Boolean {
+        val p = v.trim().split('.')
+        return p.size == 4 && p.all { it.isNotEmpty() && it.length <= 3 && it.all(Char::isDigit) && it.toInt() <= 255 }
+    }
+    fun clean(v: String): String = if (valid(v)) v.trim() else "0.0.0.0"
+}
+
+fun Settings.socksBind(): String = if (socksShare) Hosts.clean(socksHost) else "127.0.0.1"
+fun Settings.httpBind(): String = if (httpShare) Hosts.clean(httpHost) else "127.0.0.1"
+/** The HTTP proxy runs when it is switched on for this phone, for other devices, or both: the two switches are independent. */
+val Settings.httpActive: Boolean get() = httpEnabled || httpShare
+
+/** Address this app itself uses to reach its own SOCKS5 listener. */
+fun Settings.localHost(): String = socksBind().let { if (it == "0.0.0.0") "127.0.0.1" else it }
+
+/** Set when a connection starts, so probes and the TUN engine talk to the address the core really bound. */
+object LocalHost { @Volatile var host: String = "127.0.0.1" }
 
 /** Custom gateway helpers. Aether wants `ip:port` (IPv6 as `[addr]:port`). */
 object Endpoints {
@@ -101,6 +160,8 @@ fun Settings.activeLabel(): String = when (route) {
     Route.PSIPHON_REVERSE -> "Psiphon → MASQUE (HTTP/2)"
     Route.TOR_ONLY -> "Tor only"
     Route.TOR_REVERSE -> "Tor → MASQUE (HTTP/2)"
+    Route.AETHER_FIREFOX -> "${protocol.label} → Firefox · " + fxModeLabel()
+    Route.FIREFOX -> "Firefox VPN · " + fxModeLabel()
 }
 
 object SettingsStore {
@@ -143,6 +204,7 @@ object SettingsStore {
                 quickReconnect = d.quickReconnect, freshAfterDrop = d.freshAfterDrop,
                 maxTries = d.maxTries, retryDelayMs = d.retryDelayMs,
                 pingFails = d.pingFails, pingIntervalSec = d.pingIntervalSec,
+                sniMode = d.sniMode, sniList = d.sniList,
                 tunEngine = d.tunEngine, tunMtu = d.tunMtu, tcpBufferKb = d.tcpBufferKb,
                 perf = d.perf, dns = d.dns, endpoint = d.endpoint, endpoint2 = d.endpoint2,
                 extraArgs = d.extraArgs,
@@ -173,6 +235,53 @@ object SettingsStore {
             save(next)
             prefs.edit().putInt("schema", 11).apply()
         }
+        if (prefs.getInt("schema", 0) < 12) {
+            // The MASQUE server name now defaults to custom with chatgpt.com (auto could pick a name that
+            // the network cuts after the test). Only the old default (auto) is moved; a name the person
+            // chose themselves (base, or a custom list) stays.
+            val cur = _flow.value
+            if (cur.sniMode == "auto") {
+                val d = Settings()
+                val next = cur.copy(sniMode = d.sniMode, sniList = d.sniList)
+                _flow.value = next
+                save(next)
+            }
+            prefs.edit().putInt("schema", 12).apply()
+        }
+        if (prefs.getInt("schema", 0) < 13) {
+            prefs.edit().putInt("schema", 13).apply()
+        }
+        if (prefs.getInt("schema", 0) < 14) {
+            // www.cloudflare.com is no longer in the default custom list. Only the untouched list that
+            // had it as its 4th name is shortened; a list the person edited stays as it is.
+            val cur = _flow.value
+            if (cur.sniMode == "custom" && Sni.names(cur.sniList) == listOf("chatgpt.com", "discord.com", "spotify.com", "www.cloudflare.com")) {
+                val next = cur.copy(sniList = Settings().sniList)
+                _flow.value = next
+                save(next)
+            }
+            prefs.edit().putInt("schema", 14).apply()
+        }
+        if (prefs.getInt("schema", 0) < 15) {
+            // The custom SNI list is now only chatgpt.com.
+            val cur = _flow.value
+            if (cur.sniMode == "custom") {
+                val next = cur.copy(sniList = Settings().sniList)
+                _flow.value = next
+                save(next)
+            }
+            prefs.edit().putInt("schema", 15).apply()
+        }
+        if (prefs.getInt("schema", 0) < 16) {
+            // Same reset again (in case the previous build already ran step 15): custom SNI = chatgpt.com only.
+            val cur = _flow.value
+            if (cur.sniMode == "custom") {
+                val next = cur.copy(sniList = Settings().sniList)
+                _flow.value = next
+                save(next)
+            }
+            prefs.edit().putInt("schema", 16).apply()
+        }
     }
 
     fun update(f: (Settings) -> Settings) {
@@ -182,10 +291,12 @@ object SettingsStore {
     }
 
     private fun sanitize(s: Settings): Settings {
-        val socks = if (s.socksPort in 1024..65535 && s.socksPort != TOR_PORT && s.socksPort != PSIPHON_PORT) s.socksPort else 1819
+        val socks = if (s.socksPort in 1024..65535 && s.socksPort != TOR_PORT && s.socksPort != PSIPHON_PORT && s.socksPort != AETHER_FX_PORT) s.socksPort else 1819
         var http = if (s.httpPort in 1024..65535 && s.httpPort != TOR_PORT && s.httpPort != PSIPHON_PORT) s.httpPort else 1822
-        if (http == socks) http = if (socks == 1822) 1823 else 1822
-        return s.copy(socksPort = socks, httpPort = http)
+        if (http == socks) http = if (socks == 1822) 1824 else 1822
+        var all = if (s.shareAllPort in 1024..65535 && s.shareAllPort != TOR_PORT && s.shareAllPort != PSIPHON_PORT) s.shareAllPort else 1830
+        if (all == socks || all == http) all = listOf(1830, 1831, 1832, 1833).first { it != socks && it != http }
+        return s.copy(socksPort = socks, httpPort = http, shareAllPort = all)
     }
 
     private fun load(): Settings {
@@ -224,11 +335,28 @@ object SettingsStore {
             psiphonRegion = str("psiphonRegion", d.psiphonRegion),
             psiphonMode = str("psiphonMode", d.psiphonMode),
             torBridges = str("torBridges", d.torBridges),
+            torCustomBridges = str("torCustomBridges", d.torCustomBridges),
             socksPort = prefs.getInt("socksPort", d.socksPort),
             httpEnabled = prefs.getBoolean("httpEnabled", d.httpEnabled),
             httpPort = prefs.getInt("httpPort", d.httpPort),
+            socksShare = prefs.getBoolean("socksShare", prefs.getBoolean("lanShare", d.socksShare)),
+            socksHost = str("socksHost", d.socksHost),
+            httpShare = prefs.getBoolean("httpShare", prefs.getBoolean("lanShare", d.httpShare)),
+            httpHost = str("httpHost", d.httpHost),
+            shareAll = prefs.getBoolean("shareAll", d.shareAll),
+            shareAllHost = str("shareAllHost", d.shareAllHost),
+            shareAllPort = prefs.getInt("shareAllPort", d.shareAllPort),
             splitMode = str("splitMode", d.splitMode),
             splitApps = prefs.getStringSet("splitApps", emptySet()) ?: emptySet(),
+            fxMode = str("fxMode", d.fxMode).takeIf { it in setOf("auto", "fast", "pick") } ?: d.fxMode,
+            fxCountry = str("fxCountry", d.fxCountry),
+            fxTransport = str("fxTransport", d.fxTransport).takeIf { it == "h2" || it == "h3" } ?: d.fxTransport,
+            fxFallback = prefs.getBoolean("fxFallback", d.fxFallback),
+            fxPingFails = prefs.getInt("fxPingFails", d.fxPingFails),
+            sniMode = str("sniMode", d.sniMode).takeIf { it == "auto" || it == "base" || it == "custom" } ?: d.sniMode,
+            sniList = str("sniList", d.sniList),
+            fxIpVersion = str("fxIpVersion", d.fxIpVersion).takeIf { it in setOf("auto", "ipv4", "ipv6") } ?: d.fxIpVersion,
+            fxAlertPercent = prefs.getInt("fxAlertPercent", d.fxAlertPercent).coerceIn(0, 100),
         )
     }
 
@@ -249,9 +377,16 @@ object SettingsStore {
             .putString("routeBlock", s.routeBlock)
             .putString("routeDirect", s.routeDirect).putString("dns", s.dns)
             .putString("psiphonRegion", s.psiphonRegion).putString("psiphonMode", s.psiphonMode)
-            .putString("torBridges", s.torBridges).putInt("socksPort", s.socksPort)
+            .putString("torBridges", s.torBridges).putString("torCustomBridges", s.torCustomBridges).putInt("socksPort", s.socksPort)
             .putBoolean("httpEnabled", s.httpEnabled).putInt("httpPort", s.httpPort)
+            .putBoolean("socksShare", s.socksShare).putString("socksHost", s.socksHost)
+            .putBoolean("httpShare", s.httpShare).putString("httpHost", s.httpHost)
+            .putBoolean("shareAll", s.shareAll).putString("shareAllHost", s.shareAllHost).putInt("shareAllPort", s.shareAllPort)
             .putString("splitMode", s.splitMode).putStringSet("splitApps", HashSet(s.splitApps))
+            .putString("fxMode", s.fxMode).putString("fxCountry", s.fxCountry)
+            .putString("fxTransport", s.fxTransport).putString("fxIpVersion", s.fxIpVersion).putBoolean("fxFallback", s.fxFallback).putInt("fxPingFails", s.fxPingFails)
+            .putString("sniMode", s.sniMode).putString("sniList", s.sniList)
+            .putInt("fxAlertPercent", s.fxAlertPercent)
             .apply()
     }
 }
@@ -260,7 +395,33 @@ object SettingsStore {
 // they are clamped to a safe range only where they are used.
 fun Settings.tries() = maxTries.coerceIn(1, 999)
 fun Settings.retryMs(): Long = retryDelayMs.coerceIn(100, 60_000).toLong()
-fun Settings.pingLimit() = pingFails.coerceIn(1, 20)
+// Firefox routes have their own limit (Settings -> Firefox VPN); every other route uses pingFails.
+fun Settings.pingLimit() = (if (route.usesFirefox) fxPingFails else pingFails).coerceIn(1, 20)
 fun Settings.pingEverySec() = pingIntervalSec.coerceIn(1, 60)
 fun Settings.mtu() = tunMtu.coerceIn(1280, 9000)
 fun Settings.tcpKb() = tcpBufferKb.coerceIn(16, 4096)
+
+
+/** Custom Tor bridge lines typed or pasted by the user (obfs4 and webtunnel work; the app ships lyrebird only). */
+object TorBridges {
+    private val supported = setOf("obfs4", "webtunnel")
+
+    /** Cleans the text: one bridge per line, blank lines and # comments dropped, a leading "Bridge " removed. */
+    fun lines(text: String): List<String> = text.lines()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() && !it.startsWith("#") }
+        .map { it.replace(Regex("^bridge\\s+", RegexOption.IGNORE_CASE), "").trim() }
+        .filter { it.isNotEmpty() }
+
+    /** The transport word of a line, or "" for a plain bridge (IP:port ...). */
+    fun transport(line: String): String {
+        val first = line.substringBefore(' ').lowercase()
+        return if (first.isNotEmpty() && !first[0].isDigit() && first[0] != '[') first else ""
+    }
+
+    /** True when the app can run this bridge: plain, obfs4 or webtunnel. */
+    fun usable(line: String): Boolean = transport(line).let { it.isEmpty() || it in supported }
+
+    /** The file content in torrc shape (each line starts with "Bridge "), only usable lines. */
+    fun fileText(text: String): String = lines(text).filter { usable(it) }.joinToString("\n") { "Bridge $it" }
+}

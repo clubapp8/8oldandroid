@@ -27,8 +27,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.InetSocketAddress
@@ -43,21 +41,17 @@ class TunnelService : VpnService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var job: Job? = null
     private var statsJob: Job? = null
-    private var core: CoreProcess? = null
+    private var core: CoreHandle? = null
+    /** Why a Firefox session cannot go on and must not be retried (no account, quota used up, ...). */
+    @Volatile private var fxFatal: String? = null
+    /** Firefox alone could not reach Mozilla in this session, so it now goes through Aether. */
+    @Volatile private var fxChained = false
     private var tun: ParcelFileDescriptor? = null
     private var hevOn = false
     private var t2sOn = false
     private var sbOn = false
     private var foreground = false
     private var stopping = false
-    /** Stop (pause): the TUN is closed but the core stays connected, so Start is instant. */
-    @Volatile private var paused = false
-    /** The user wants the TUN down; survives a core reconnect so it does not come back by itself. */
-    @Volatile private var wantPaused = false
-    @Volatile private var sessionVpn = false
-    @Volatile private var liveSettings: Settings? = null
-    @Volatile private var livePort = 0
-    private val pauseLock = Mutex()
     @Volatile private var rescanRequested = false
     @Volatile private var networkChanged = false
     private var netCb: ConnectivityManager.NetworkCallback? = null
@@ -66,6 +60,8 @@ class TunnelService : VpnService() {
     /** Last time the TUN engine reported data arriving for the apps (SystemClock.elapsedRealtime). */
     @Volatile private var lastRxAt = 0L
     private var psiSlot = 0
+    @Volatile private var curSettings: Settings? = null
+    @Volatile private var curPort = 0
     private var wake: PowerManager.WakeLock? = null
     private var wifi: WifiManager.WifiLock? = null
 
@@ -73,33 +69,36 @@ class TunnelService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(
-            NotificationChannel(CHANNEL, getString(R.string.notif_channel), NotificationManager.IMPORTANCE_LOW)
-        )
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= 26) {
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL, getString(R.string.notif_channel), NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+        // Status, pause and the Firefox data left all change what the notification, the widget and the
+        // icon shortcut show: one collector redraws the three (StateFlow skips equal values).
         scope.launch {
-            Engine.status.collect { st ->
-                if (foreground) nm.notify(NOTIF_ID, notification(st))
-            }
+            kotlinx.coroutines.flow.combine(Engine.status, Engine.paused, Engine.fxLeft, Engine.fxAccount) { _, _, _, _ -> 0 }
+                .collect {
+                    if (foreground) nm.notify(NOTIF_ID, notification(textFor(Engine.status.value)))
+                    VpnWidget.refresh(this@TunnelService)
+                    VpnShortcuts.update(this@TunnelService)
+                }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> stopSession()
-            ACTION_PAUSE -> {
-                scope.launch { pauseTun() }
-                dropIfIdle()
-            }
-            ACTION_RESUME -> {
-                scope.launch { resumeTun() }
-                dropIfIdle()
-            }
             // Only meaningful while a link is up; the monitor loop picks the flag up.
+            ACTION_PAUSE -> pauseVpn()
+            ACTION_RESUME -> resumeVpn()
             ACTION_RESCAN -> if (Engine.status.value.phase == Phase.CONNECTED) rescanRequested = true
             else -> startSession()
         }
-        return START_NOT_STICKY
+        // STICKY: if the system or the phone maker's battery manager kills the process while the VPN
+        // is on, Android starts the service again and it reconnects, instead of staying off.
+        return START_STICKY
     }
 
     override fun onRevoke() {
@@ -118,60 +117,51 @@ class TunnelService : VpnService() {
         promote()
         if (stopping || job?.isActive == true) return
         val s = SettingsStore.current
-        sessionVpn = s.vpnMode
-        paused = false
-        wantPaused = false
         Engine.logs.value = emptyList()
         Engine.lastReason.value = null
         Engine.resetLive()
+        Engine.paused.value = false
         Engine.status.value = Status(Phase.CONNECTING, 1)
         networkChanged = false
         psiSlot = 0
+        fxChained = false
         watchNetwork()
         job = scope.launch { run(s) }
     }
 
-    /** A pause/resume command that arrives with no session running must not leave an idle service behind. */
-    private fun dropIfIdle() {
-        if (job?.isActive != true && !stopping) stopSelf()
-    }
-
-    /**
-     * Stop button: closes the TUN (the key icon goes away and apps use the normal network) but leaves
-     * Aether / Psiphon / Tor connected and monitored, so Start can bring the VPN back in a moment.
-     */
-    private suspend fun pauseTun() = pauseLock.withLock {
-        if (!sessionVpn || paused || stopping || Engine.status.value.phase != Phase.CONNECTED) return@withLock
-        wantPaused = true
-        withContext(Dispatchers.IO) { stopTunSide() }
-        paused = true
-        Engine.rxBps.value = 0
-        Engine.txBps.value = 0
-        Engine.status.value = Status(Phase.PAUSED)
-        Engine.log("Stopped: the VPN interface is closed, the core stays connected")
-    }
-
-    /** Start button after Stop: raises the TUN again over the core that is already up. */
-    private suspend fun resumeTun() = pauseLock.withLock {
-        wantPaused = false
-        // Not paused yet (the core is reconnecting): the run loop raises the TUN itself when it is back.
-        if (!paused || stopping) return@withLock
-        val s = liveSettings ?: return@withLock
-        Engine.status.value = Status(Phase.CONNECTING, 1)
-        val ok = withContext(Dispatchers.IO) { bringUpTun(s, livePort) }
-        if (!ok) {
-            stopSession(getString(R.string.vpn_iface_failed))
-            return@withLock
+    /** Stop button: closes the VPN interface (key icon gone) but leaves the core running. */
+    private fun pauseVpn() {
+        if (stopping || Engine.paused.value) return
+        if (Engine.status.value.phase != Phase.CONNECTED || !SettingsStore.current.vpnMode) return
+        Engine.paused.value = true
+        scope.launch {
+            withContext(Dispatchers.IO) { stopTunSide() }
+            Engine.rxBps.value = 0
+            Engine.txBps.value = 0
+            Engine.log("VPN paused: interface off, core still running")
         }
-        paused = false
-        val now = SystemClock.elapsedRealtime()
-        connectedAt = now
-        lastRxAt = now
-        Engine.status.value = Status(Phase.CONNECTED)
-        Engine.log("Started again: the VPN interface is up")
     }
 
-    private fun stopSession(error: String? = null) {
+    /** Start button: brings the VPN interface back on the already running core, so it is instant. */
+    private fun resumeVpn() {
+        if (stopping || !Engine.paused.value) return
+        val s = curSettings ?: return
+        val port = curPort
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                synchronized(this@TunnelService) { if (tun == null) bringUpTun(s, port) else true }
+            }
+            if (ok) {
+                lastRxAt = SystemClock.elapsedRealtime()
+                Engine.paused.value = false
+                Engine.log("VPN resumed")
+            } else {
+                Engine.log("Could not bring the VPN back, try again")
+            }
+        }
+    }
+
+    private fun stopSession() {
         if (stopping) return
         stopping = true
         Engine.status.value = Status(Phase.STOPPING)
@@ -184,29 +174,34 @@ class TunnelService : VpnService() {
                 stopTunSide()
                 val c = core
                 core = null
+                Fx.session = null
                 c?.stop()
             }
             job?.join()
-            finish(error)
+            finish(null)
             stopping = false
         }
     }
 
     private suspend fun finish(error: String?) {
-        paused = false
-        wantPaused = false
         teardown()
+        Fx.refresh(this)
         Engine.resetLive()
+        Engine.paused.value = false
         Engine.status.value = Status(Phase.IDLE, error = error)
+        VpnWidget.refresh(this)
+        VpnShortcuts.update(this)
         foreground = false
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
+        else stopForeground(true)
         stopSelf()
     }
 
     private suspend fun run(base: Settings) {
         var s = base
+        LocalHost.host = s.localHost()
         val port = ArgBuilder.exitPort(s)
-        livePort = port
+        curPort = port
         var failures = 0
         var cycle = 0
         var everUp = false
@@ -224,39 +219,50 @@ class TunnelService : VpnService() {
             add(s.socksPort)
             if (s.route.usesPsiphon && s.route != Route.PSIPHON_ONLY) add(PSIPHON_PORT)
             if (s.route.usesTor && s.route != Route.TOR_ONLY) add(TOR_PORT)
-            if (s.httpEnabled) add(s.httpPort)
+            if (s.httpActive && !s.route.usesFirefox) add(s.httpPort)
+            if (s.route == Route.AETHER_FIREFOX || (s.route == Route.FIREFOX && s.fxFallback)) add(AETHER_FX_PORT)
         }.distinct()
         val busy = withContext(Dispatchers.IO) { ports.firstOrNull { portOpen(it) } }
         if (busy != null) {
             finish(getString(R.string.port_busy, busy))
             return
         }
+        // One address + port that shares the final output of the current mode (Aether / Psiphon / Tor) with other devices.
+        if (s.shareAll) {
+            val err = withContext(Dispatchers.IO) {
+                ShareGateway.start(Hosts.clean(s.shareAllHost), s.shareAllPort, LocalHost.host, port)
+            }
+            if (err != null) {
+                finish(getString(R.string.share_all_failed, err))
+                return
+            }
+        }
 
         while (currentCoroutineContext().isActive) {
             val attempt = failures + 1
-            liveSettings = s
             Engine.status.value = Status(if (everUp) Phase.RECONNECTING else Phase.CONNECTING, attempt)
+            if (everUp) awaitNetwork()
             val fresh = cycle > 0 || forceFresh
             forceFresh = false
             Engine.log("Starting core, attempt $attempt of ${s.tries()}" + if (fresh) " (fresh scan)" else "")
 
             if (startCore(s, port, fresh = fresh)) {
-                // After a reconnect the VPN stays off if the user pressed Stop before the link dropped.
-                val startPaused = s.vpnMode && wantPaused
-                if (s.vpnMode && tun == null && !startPaused && !bringUpTun(s, port)) {
+                curSettings = s
+                // While paused (Stop button) the core runs but the VPN interface stays off.
+                if (s.vpnMode && tun == null && !Engine.paused.value && !bringUpTun(s, port)) {
                     finish(getString(R.string.vpn_iface_failed))
                     return
                 }
-                paused = startPaused
                 everUp = true
                 failures = 0
                 cycle = 0
                 networkChanged = false
                 connectedAt = SystemClock.elapsedRealtime()
                 lastRxAt = connectedAt
-                Engine.status.value = Status(if (startPaused) Phase.PAUSED else Phase.CONNECTED)
+                Engine.status.value = Status(Phase.CONNECTED)
                 Engine.log("Connected via ${s.activeLabel()}")
                 scope.launch { fetchExit(port) }
+                if (s.route.usesFirefox) scope.launch { pollFxQuota() }
                 val speedJob = scope.launch {
                     // Only measures and shows the speed. It no longer restarts the core: a restart
                     // in the middle of a user's download cuts that download.
@@ -299,9 +305,17 @@ class TunnelService : VpnService() {
                     s = s.copy(carrier = next)
                 }
             } else {
+                val fatal = fxFatal
+                if (fatal != null) {
+                    // Retrying cannot fix this (no account, used-up quota, ...): say so and stop.
+                    fxFatal = null
+                    stopCore()
+                    finish(fatal)
+                    return
+                }
                 failures++
                 Engine.lastReason.value = getString(R.string.reason_start, attempt)
-                if (s.route.usesPsiphon && core?.datastoreFailed == true) {
+                if (s.route.usesPsiphon && (core as? CoreProcess)?.datastoreFailed == true) {
                     psiSlot++
                     Engine.log("Psiphon could not open its data folder: the next attempt uses a fresh one")
                 }
@@ -309,9 +323,18 @@ class TunnelService : VpnService() {
                     failures = 0
                     cycle++
                     if (cycle >= 2) {
+                        if (!everUp) {
+                            stopCore()
+                            finish(getString(R.string.connect_failed))
+                            return
+                        }
+                        // The link worked before, so a failure now is usually the phone being offline
+                        // (screen off, Doze, no signal). Do not turn the VPN off: keep trying slowly
+                        // and come back by itself when the network returns.
+                        cycle = 1
+                        Engine.log("Still offline. The VPN stays on and keeps trying every 20 s")
                         stopCore()
-                        finish(getString(R.string.connect_failed))
-                        return
+                        delay(20_000)
                     }
                     Engine.log("No luck. Dropping everything and starting over with a fresh scan")
                 }
@@ -321,9 +344,77 @@ class TunnelService : VpnService() {
         }
     }
 
+    /** Reads the active Firefox account's data left every half minute while the session runs. */
+    private suspend fun pollFxQuota() {
+        var round = 0
+        while (currentCoroutineContext().isActive) {
+            val c = Fx.session
+            if (c == null || !c.alive) return
+            val u = withContext(Dispatchers.IO) { c.status() }?.optJSONObject("active_account")?.optJSONObject("usage")
+            if (u != null) {
+                val t = fxQuotaText(u.optBoolean("unlimited"), u.optLong("limit_bytes"), u.optLong("remaining_bytes"), u.optString("reset_at").take(10).takeIf { !it.startsWith("0001") } ?: "")
+                if (t.isNotEmpty()) Engine.fxQuota.value = t
+            }
+            // Every account once a minute: the daily usage, the low-data alert and the account-changed notice.
+            if (round % 2 == 0) {
+                val list = withContext(Dispatchers.IO) { c.accountList() }?.accounts
+                if (list != null) {
+                    val st = SettingsStore.current
+                    withContext(Dispatchers.IO) { FxUsage.record(this@TunnelService, list, st.fxAlertPercent, notifySwitch = true) }
+                    list.firstOrNull { it.active }?.let { a ->
+                        Engine.fxAccount.value = a.email
+                        Engine.fxLeft.value = if (a.unlimited) getString(R.string.fx_unlimited) else if (a.limitBytes > 0) FxUsage.gb(a.remainingBytes) else null
+                    }
+                }
+            }
+            round++
+            delay(30_000)
+        }
+    }
+
+    /** Waits (without burning connection attempts) until the phone has a real network again. */
+    private suspend fun awaitNetwork() {
+        val cm = (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager) ?: return
+        var logged = false
+        while (currentCoroutineContext().isActive && Compat.activeNetwork(cm) == null) {
+            if (!logged) { Engine.log("No network. Waiting for it to come back"); logged = true }
+            delay(2000)
+        }
+    }
+
     // ------------------------------------------------------------------- core
 
     private suspend fun startCore(s: Settings, port: Int, fresh: Boolean): Boolean {
+        if (s.route == Route.FIREFOX) {
+            if (!fxChained) {
+                if (startFirefox(s, port)) return true
+                // Retrying cannot fix an account problem, and the person may have switched the fallback off.
+                if (fxFatal != null || !s.fxFallback) return false
+                Engine.log("Mozilla could not be reached directly: trying through Aether")
+                stopCore()
+                fxChained = true
+            }
+            if (startChained(s, port, fresh)) return true
+            // The direct way gets another chance on the next attempt.
+            if (fxFatal == null) fxChained = false
+            return false
+        }
+        if (s.route == Route.AETHER_FIREFOX) return startChained(s, port, fresh)
+        return startAether(s, port, fresh)
+    }
+
+    /** Aether first, on its own loopback port; the Firefox core then reaches Mozilla through it. */
+    private suspend fun startChained(s: Settings, port: Int, fresh: Boolean): Boolean {
+        val inner = s.copy(
+            route = Route.AETHER, socksPort = AETHER_FX_PORT,
+            socksShare = false, httpEnabled = false, httpShare = false
+        )
+        if (!startAether(inner, AETHER_FX_PORT, fresh)) return false
+        Engine.log("Aether is up, starting Firefox VPN behind it")
+        return startFirefox(s, port, upstream = "127.0.0.1:$AETHER_FX_PORT", parent = core)
+    }
+
+    private suspend fun startAether(s: Settings, port: Int, fresh: Boolean): Boolean {
         withContext(Dispatchers.IO) {
             Leftovers.kill()
             cleanPsiphonDirs()
@@ -344,6 +435,11 @@ class TunnelService : VpnService() {
             else -> 300_000L
         }
         val deadline = SystemClock.elapsedRealtime() + limit
+        // Tor opens its SOCKS port at once, long before a circuit works. So for Tor routes the
+        // connection only counts as up after a real request has gone through it.
+        var torOk = !s.route.usesTor
+        var lastTorProbe = 0L
+        var torLogged = false
         while (currentCoroutineContext().isActive && SystemClock.elapsedRealtime() < deadline) {
             if (!c.alive) return false
             val waited = SystemClock.elapsedRealtime() - (deadline - limit)
@@ -355,7 +451,84 @@ class TunnelService : VpnService() {
                 // Plain Aether: the port can accept connections before the tunnel is validated, so do
                 // not bring up the VPN (or show Connected) until Aether says it is really ready.
                 (s.route != Route.AETHER || c.socksReady || waited > 90_000)
-            if (ready) return true
+            if (ready && !torOk) {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastTorProbe >= 3_000) {
+                    lastTorProbe = now
+                    if (!torLogged) { Engine.log("Waiting until Tor really carries traffic"); torLogged = true }
+                    torOk = withContext(Dispatchers.IO) {
+                        Socks.httpGet(port, "cp.cloudflare.com", "/generate_204", 15_000)
+                            ?: Socks.httpGet(port, "www.gstatic.com", "/generate_204", 15_000)
+                    } != null
+                    if (torOk) Engine.log("Tor is carrying traffic")
+                }
+            }
+            if (ready && torOk) return true
+            delay(500)
+        }
+        return false
+    }
+
+    /**
+     * Firefox VPN: starts the Firefox core on the SOCKS port and waits until it has really opened a
+     * session to Mozilla. Problems that retrying cannot fix are left in [fxFatal].
+     */
+    private suspend fun startFirefox(s: Settings, port: Int, upstream: String? = null, parent: CoreHandle? = null): Boolean {
+        withContext(Dispatchers.IO) {
+            // A chained start must not kill the Aether that was just started.
+            if (parent == null) Leftovers.kill()
+            Fx.releaseManagement()
+        }
+        fxFatal = null
+        if (Fx.accountCount(this) == 0) {
+            Engine.log("Firefox VPN: no account yet")
+            fxFatal = getString(R.string.fx_err_no_account)
+            return false
+        }
+        val c = FirefoxCore(this)
+        core = if (parent != null) ChainCore(parent, c) else c
+        Fx.session = c
+        try {
+            withContext(Dispatchers.IO) { c.start(s, off = false, upstream = upstream) }
+        } catch (e: Exception) {
+            Engine.log("Could not start the Firefox core: ${e.message}")
+            return false
+        }
+        // The core gives up a connection attempt by itself after about a minute; allow a little more.
+        val deadline = SystemClock.elapsedRealtime() + 150_000L
+        while (currentCoroutineContext().isActive && SystemClock.elapsedRealtime() < deadline) {
+            if (!c.alive) return false
+            if (!c.apiReady) { delay(300); continue }
+            val st = withContext(Dispatchers.IO) { c.status() }
+            if (st != null) {
+                val state = st.optJSONObject("state")
+                val phase = state?.optString("phase").orEmpty()
+                val code = state?.optString("code").orEmpty()
+                val failure = st.optString("connect_failure")
+                when {
+                    code == "no_accounts" -> { fxFatal = getString(R.string.fx_err_no_account); return false }
+                    code == "no_usable_account" -> {
+                        fxFatal = getString(R.string.fx_err_no_usable, state?.optString("message").orEmpty())
+                        return false
+                    }
+                    failure == "sign_in" -> { fxFatal = getString(R.string.fx_err_sign_in); return false }
+                    failure == "quota" -> { fxFatal = getString(R.string.fx_err_quota); return false }
+                    failure == "not_entitled" -> { fxFatal = getString(R.string.fx_err_not_entitled); return false }
+                    failure == "region" -> { fxFatal = getString(R.string.fx_err_region); return false }
+                    failure == "location_refused" -> { fxFatal = getString(R.string.fx_err_location); return false }
+                    failure.isNotEmpty() -> {
+                        Engine.log("Firefox VPN: connecting failed ($failure)")
+                        return false
+                    }
+                }
+                val pending = st.optBoolean("connect_pending")
+                if (phase == "running" && !pending && st.optJSONObject("proxy") != null &&
+                    withContext(Dispatchers.IO) { portOpen(port) }
+                ) {
+                    Engine.log("Firefox VPN: connected to Mozilla")
+                    return true
+                }
+            }
             delay(500)
         }
         return false
@@ -374,11 +547,12 @@ class TunnelService : VpnService() {
     private suspend fun stopCore() {
         val c = core ?: return
         core = null
+        Fx.session = null
         withContext(Dispatchers.IO) { c.stop() }
     }
 
     private fun portOpen(port: Int): Boolean = try {
-        Socket().use { it.connect(InetSocketAddress("127.0.0.1", port), 300) }
+        Socket().use { it.connect(InetSocketAddress(LocalHost.host, port), 300) }
         true
     } catch (_: Exception) {
         false
@@ -396,10 +570,15 @@ class TunnelService : VpnService() {
      */
     private suspend fun monitor(s: Settings, port: Int) {
         val slow = s.route.slow
-        val timeout = if (slow) 25_000 else 8_000
+        // Firefox VPN goes through Mozilla's proxy, which can answer slowly on a weak network. It is
+        // given a patient monitor of its own: a longer probe timeout (two hosts are tried, so a dead
+        // link is noticed after about 2 x 12 s), at least 10 s between probes, and data that arrived
+        // in the last 20 s counts as proof that the link is alive. The failure limit is its own setting.
+        val fx = s.route.usesFirefox
+        val timeout = if (slow) 25_000 else if (fx) 12_000 else 8_000
         val limit = if (slow) maxOf(s.pingLimit(), 5) else s.pingLimit()
-        val ticks = (if (slow) maxOf(s.pingEverySec(), 8) else s.pingEverySec()) * 2
-        val aliveWindowMs = if (slow) 20_000L else 0L
+        val ticks = (if (slow) maxOf(s.pingEverySec(), 8) else if (fx) maxOf(s.pingEverySec(), 10) else s.pingEverySec()) * 2
+        val aliveWindowMs = if (slow || fx) 20_000L else 0L
         var fails = 0
         while (currentCoroutineContext().isActive) {
             if (rescanRequested || networkChanged) return
@@ -487,13 +666,13 @@ class TunnelService : VpnService() {
      */
     private fun watchNetwork() {
         if (netCb != null) return
-        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val cm = (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager) ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 val prev = lastNet
                 lastNet = network
                 if (prev != null && prev != network &&
-                    (Engine.status.value.phase == Phase.CONNECTED || Engine.status.value.phase == Phase.PAUSED) &&
+                    Engine.status.value.phase == Phase.CONNECTED &&
                     SystemClock.elapsedRealtime() - connectedAt > 3000
                 ) {
                     Engine.lastReason.value = getString(R.string.reason_network)
@@ -503,7 +682,7 @@ class TunnelService : VpnService() {
             }
         }
         try {
-            cm.registerDefaultNetworkCallback(cb)
+            Compat.registerDefault(cm, cb)
             netCb = cb
         } catch (e: Exception) {
             Engine.log("Network watcher unavailable: ${e.message}")
@@ -514,7 +693,7 @@ class TunnelService : VpnService() {
         val cb = netCb ?: return
         netCb = null
         lastNet = null
-        runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
+        runCatching { (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.unregisterNetworkCallback(cb) }
     }
 
     // -------------------------------------------------------------------- tun
@@ -536,7 +715,7 @@ class TunnelService : VpnService() {
         // so the TUN keeps real resolver addresses and no fake-address mode is needed.
         val useSb = s.tunEngine == "singbox" && SingBox.available
         if (s.tunEngine == "singbox" && !useSb) Engine.log("sing-box library is not in this build, using hev-socks5-tunnel")
-        val remoteDns = !useSb && (s.route.slow || s.tunEngine == "hev-tcp")
+        val remoteDns = !useSb && (s.route.slow || s.route.usesFirefox || s.tunEngine == "hev-tcp")
         val v6 = s.ipVersion != "4" && !s.route.slow && !remoteDns
         if (v6) {
             b.addAddress("fc00::1", 128)
@@ -590,7 +769,7 @@ class TunnelService : VpnService() {
         val yml = ArrayList<String>()
         yml += listOf("tunnel:", "  mtu: ${s.mtu()}", "  ipv4: 198.18.0.1")
         if (v6) yml += "  ipv6: 'fc00::1'"
-        yml += listOf("socks5:", "  port: $port", "  address: 127.0.0.1")
+        yml += listOf("socks5:", "  port: $port", "  address: ${LocalHost.host}")
         // Standard SOCKS5 UDP ASSOCIATE for every engine mode except hev-tcp. Leaving this line out
         // is not "no UDP": hev then defaults to its own UDP-over-TCP command (0x05), which Psiphon's
         // SOCKS proxy rejects once per flow, so apps that retry QUIC flood it with refused connections.
@@ -797,9 +976,12 @@ class TunnelService : VpnService() {
     }
 
     private fun teardownBlocking() {
+        runCatching { ShareGateway.stop() }
         unwatchNetwork()
         stopTunSide()
-        core?.stop()
+        val c = core
+        Fx.session = null
+        c?.stop()
         core = null
         wake?.let { if (it.isHeld) it.release() }
         wake = null
@@ -809,7 +991,7 @@ class TunnelService : VpnService() {
 
     private fun acquireWake(s: Settings) {
         if (!s.keepAwake) return
-        val pm = getSystemService(PowerManager::class.java)
+        val pm = (getSystemService(Context.POWER_SERVICE) as PowerManager)
         wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "8vpn:core").apply {
             setReferenceCounted(false)
             acquire()
@@ -828,44 +1010,42 @@ class TunnelService : VpnService() {
     // ----------------------------------------------------------- notification
 
     private fun textFor(st: Status): String = when (st.phase) {
-        Phase.CONNECTED -> getString(R.string.connected) + " · " + SettingsStore.current.activeLabel()
+        Phase.CONNECTED -> if (Engine.paused.value) getString(R.string.vpn_paused) else getString(R.string.connected) + " · " + SettingsStore.current.activeLabel()
         Phase.CONNECTING -> getString(R.string.connecting)
         Phase.RECONNECTING -> getString(R.string.reconnecting) + " " + getString(R.string.attempt_of, st.attempt, SettingsStore.current.tries())
         Phase.STOPPING -> getString(R.string.stopping)
-        Phase.PAUSED -> getString(R.string.paused) + " · " + SettingsStore.current.activeLabel()
         Phase.IDLE -> getString(R.string.disconnected)
     }
 
-    private fun notification(st: Status): Notification {
-        val text = textFor(st)
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+    private fun notification(text: String): Notification {
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), Compat.immutable())
         val stop = PendingIntent.getService(
-            this, 1, Intent(this, TunnelService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE
+            this, 1, Intent(this, TunnelService::class.java).setAction(ACTION_STOP), Compat.immutable()
         )
-        fun action(label: Int, code: Int, act: String) = Notification.Action.Builder(
-            Icon.createWithResource(this, R.drawable.ic_stat), getString(label),
-            PendingIntent.getService(this, code, Intent(this, TunnelService::class.java).setAction(act), PendingIntent.FLAG_IMMUTABLE)
-        ).build()
-        val b = Notification.Builder(this, CHANNEL)
+        // Firefox VPN: the data left on the active account sits in the header line, so it shows collapsed.
+        val left = Engine.fxLeft.value?.takeIf { Engine.status.value.phase == Phase.CONNECTED && SettingsStore.current.route.usesFirefox }
+        val who = Engine.fxAccount.value?.let { FxUsage.shortName(it) }
+        @Suppress("DEPRECATION")
+        val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL) else Notification.Builder(this)
+        if (left != null) {
+            b.setSubText(getString(R.string.fx_data_left, left))
+            b.setStyle(Notification.BigTextStyle().bigText(text + "\n" + (who?.let { "$it · " } ?: "") + getString(R.string.fx_data_left, left)))
+        }
+        return b
             .setSmallIcon(R.drawable.ic_stat)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(text)
             .setOngoing(true)
             .setContentIntent(open)
-        // Stop / Start only exist in VPN mode (proxy mode has no TUN to close).
-        if (sessionVpn && st.phase == Phase.CONNECTED) b.addAction(action(R.string.pause_action, 2, ACTION_PAUSE))
-        if (sessionVpn && st.phase == Phase.PAUSED) b.addAction(action(R.string.resume_action, 3, ACTION_RESUME))
-        b.addAction(
-            Notification.Action.Builder(
-                Icon.createWithResource(this, R.drawable.ic_stat), getString(R.string.disconnect), stop
-            ).build()
-        )
-        return b.build()
+            .addAction(
+                Notification.Action.Builder(R.drawable.ic_stat, getString(R.string.disconnect), stop).build()
+            )
+            .build()
     }
 
     private fun promote() {
         if (foreground) return
-        val n = notification(Status(Phase.CONNECTING))
+        val n = notification(getString(R.string.connecting))
         if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         else startForeground(NOTIF_ID, n)
         foreground = true
@@ -880,22 +1060,21 @@ class TunnelService : VpnService() {
         const val ACTION_RESUME = "app.vpn8.RESUME"
         private const val SLOW_BPS = 150_000L // below ~150 KB/s the link is treated as unusable
 
-        fun rescan(ctx: Context) {
-            ctx.startService(Intent(ctx, TunnelService::class.java).setAction(ACTION_RESCAN))
-        }
-
-        /** Stop: close the VPN interface but keep the core connected. */
         fun pause(ctx: Context) {
             ctx.startService(Intent(ctx, TunnelService::class.java).setAction(ACTION_PAUSE))
         }
 
-        /** Start after Stop: bring the VPN interface back over the existing connection. */
         fun resume(ctx: Context) {
             ctx.startService(Intent(ctx, TunnelService::class.java).setAction(ACTION_RESUME))
         }
 
+        fun rescan(ctx: Context) {
+            ctx.startService(Intent(ctx, TunnelService::class.java).setAction(ACTION_RESCAN))
+        }
+
         fun start(ctx: Context) {
-            ctx.startForegroundService(Intent(ctx, TunnelService::class.java))
+            val i = Intent(ctx, TunnelService::class.java)
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
         }
 
         fun stop(ctx: Context) {

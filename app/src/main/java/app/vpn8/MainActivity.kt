@@ -61,6 +61,10 @@ class MainActivity : ComponentActivity() {
 private fun Root(onLanguageChanged: () -> Unit) {
     val ctx = LocalContext.current
     var screen by rememberSaveable { mutableIntStateOf(HOME) }
+    // Where the Logs screen returns to: Settings when it was opened from there, otherwise Home.
+    var logsBack by rememberSaveable { mutableIntStateOf(HOME) }
+    // Where the Firefox account screen returns to: Settings when it was opened from there, otherwise Home.
+    var fxBack by rememberSaveable { mutableIntStateOf(HOME) }
 
     val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     LaunchedEffect(Unit) {
@@ -70,7 +74,7 @@ private fun Root(onLanguageChanged: () -> Unit) {
     }
 
     BackHandler(enabled = screen != HOME) {
-        screen = if (screen == SPLIT || screen == ABOUT) SETTINGS else HOME
+        screen = if (screen == SPLIT || screen == ABOUT) SETTINGS else if (screen == LOGS) logsBack else if (screen == FXACCOUNT) fxBack else HOME
     }
 
     val glow = LocalExtra.current.a
@@ -86,14 +90,19 @@ private fun Root(onLanguageChanged: () -> Unit) {
                 label = "nav"
             ) { sc ->
                 when (sc) {
-                    HOME -> HomeScreen(openSettings = { screen = SETTINGS }, openLogs = { screen = LOGS })
-                    SETTINGS -> SettingsScreen(
-                        back = { screen = HOME }, openLogs = { screen = LOGS }, openAbout = { screen = ABOUT },
-                        openSplit = { screen = SPLIT }, onLanguageChanged = onLanguageChanged
+                    HOME -> HomeScreen(
+                        openSettings = { screen = SETTINGS }, openLogs = { logsBack = HOME; screen = LOGS },
+                        openFxAccount = { fxBack = HOME; screen = FXACCOUNT }
                     )
-                    LOGS -> LogsScreen(back = { screen = HOME })
+                    SETTINGS -> SettingsScreen(
+                        back = { screen = HOME }, openLogs = { logsBack = SETTINGS; screen = LOGS }, openAbout = { screen = ABOUT },
+                        openSplit = { screen = SPLIT }, openFxAccount = { fxBack = SETTINGS; screen = FXACCOUNT },
+                        onLanguageChanged = onLanguageChanged
+                    )
+                    LOGS -> LogsScreen(back = { screen = logsBack })
                     ABOUT -> AboutScreen(back = { screen = SETTINGS })
                     SPLIT -> SplitScreen(back = { screen = SETTINGS })
+                    FXACCOUNT -> FxAccountScreen(back = { screen = fxBack })
                 }
             }
         }
@@ -105,3 +114,4 @@ private const val SETTINGS = 1
 private const val LOGS = 2
 private const val ABOUT = 3
 private const val SPLIT = 4
+private const val FXACCOUNT = 5

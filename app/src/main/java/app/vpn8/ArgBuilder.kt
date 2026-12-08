@@ -1,7 +1,10 @@
 package app.vpn8
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import java.io.File
+import java.net.Inet4Address
 
 /** Turns the user's settings into Aether command line flags. */
 object ArgBuilder {
@@ -20,8 +23,8 @@ object ArgBuilder {
         val r = s.route
 
         a += listOf("--config", File(dir, "aether.toml").path)
-        a += listOf("--bind", "127.0.0.1:${s.socksPort}")
-        if (s.httpEnabled) a += listOf("--http-proxy", "127.0.0.1:${s.httpPort}")
+        a += listOf("--bind", "${s.socksBind()}:${s.socksPort}")
+        if (s.httpActive && !s.route.usesFirefox) a += listOf("--http-proxy", "${s.httpBind()}:${s.httpPort}")
 
         when (r) {
             Route.AETHER_PSIPHON -> a += "--psiphon"
@@ -30,7 +33,7 @@ object ArgBuilder {
             Route.AETHER_TOR -> a += "--tor"
             Route.TOR_ONLY -> a += "--tor-only"
             Route.TOR_REVERSE -> a += "--tor-reverse"
-            Route.AETHER -> {}
+            Route.AETHER, Route.AETHER_FIREFOX, Route.FIREFOX -> {}
         }
 
         if (!r.noWarp) {
@@ -70,6 +73,23 @@ object ArgBuilder {
                 }
             }
 
+            // Server name of the MASQUE ClientHello (MASQUE, and both hops of MASQUE-in-MASQUE).
+            //   auto   : the core tests its own list and uses the best name that passes (the default, no flag)
+            //   base   : always www.cloudflare.com
+            //   custom : one name is sent as it is; several names replace the list that auto chooses from
+            if (proto == Protocol.MASQUE || proto == Protocol.MIM) {
+                when (s.sniMode) {
+                    "base" -> a += listOf("--masque-sni", "base")
+                    "custom" -> {
+                        val names = Sni.names(s.sniList)
+                        when {
+                            names.size == 1 -> a += listOf("--masque-sni", names[0])
+                            names.size > 1 -> a += listOf("--masque-sni", "auto", "--masque-sni-list", names.joinToString(","))
+                        }
+                    }
+                }
+            }
+
             a += listOf("--scan", s.scan)
             if (s.noize != "default") a += listOf("--noize", s.noize)
             a += when (s.ipVersion) { "6" -> "-6"; "dual" -> "--dual"; else -> "-4" }
@@ -84,21 +104,72 @@ object ArgBuilder {
         if (r.usesPsiphon) {
             a += listOf("--psiphon-bin", "$nl/libpsiphon.so")
             a += listOf("--psiphon-dir", File(dir, if (psiSlot == 0) "psiphon" else "psiphon-$psiSlot").path)
-            if (r != Route.PSIPHON_ONLY) a += listOf("--psiphon-bind", "127.0.0.1:$PSIPHON_PORT")
+            if (r != Route.PSIPHON_ONLY) a += listOf("--psiphon-bind", "${s.socksBind()}:$PSIPHON_PORT")
             a += listOf("--psiphon-mode", s.psiphonMode)
             if (s.psiphonRegion.isNotBlank()) a += listOf("--psiphon-region", s.psiphonRegion.uppercase())
+            // Psiphon (a Go program) finds no DNS server on Android and tries 127.0.0.1:53, which
+            // is refused, so it can never download its server list. Give it real DNS servers.
+            // A --psiphon-config the user typed in the extra arguments wins.
+            if (!s.extraArgs.contains("--psiphon-config")) {
+                psiphonConfig(ctx, s, dir)?.let { a += listOf("--psiphon-config", it.path) }
+            }
         }
         if (r.usesTor) {
             a += listOf("--tor-dir", File(dir, "tor").path)
-            if (r != Route.TOR_ONLY) a += listOf("--tor-bind", "127.0.0.1:$TOR_PORT")
+            if (r != Route.TOR_ONLY) a += listOf("--tor-bind", "${s.socksBind()}:$TOR_PORT")
             when (s.torBridges) {
                 "always" -> a += "--tor-bridges"
                 "never" -> a += "--no-tor-bridges"
+                "custom" -> {
+                    // The user's own bridge lines go to a file in torrc shape; empty or unusable text means automatic.
+                    val txt = TorBridges.fileText(s.torCustomBridges)
+                    if (txt.isNotEmpty()) {
+                        dir.mkdirs()
+                        val f = File(dir, "tor-bridges.txt")
+                        f.writeText(txt + "\n")
+                        a += listOf("--tor-bridge-file", f.path)
+                    }
+                }
             }
         }
         if (s.perf != "auto") a += listOf("--perf", s.perf)
         a += splitArgs(s.extraArgs)
         return a
+    }
+
+    /**
+     * Writes a small Psiphon config laid over Aether's built-in one. It only sets
+     * DNSResolverAlternateServers: the phone's own DNS servers first (they work on this very
+     * network), then the user's DNS setting, then a few public resolvers.
+     */
+    private fun psiphonConfig(ctx: Context, s: Settings, dir: File): File? = try {
+        val servers = LinkedHashSet<String>()
+        servers += systemDns(ctx)
+        s.dns.split(',', ' ', ';', '\n').map { it.trim() }.filter { Hosts.valid(it) }.forEach { servers += it }
+        servers += listOf("1.1.1.1", "8.8.8.8", "9.9.9.9", "1.0.0.1", "8.8.4.4")
+        val list = servers.filter { it != "0.0.0.0" && !it.startsWith("127.") }.take(8)
+        dir.mkdirs()
+        val f = File(dir, "psiphon-config.json")
+        f.writeText("{\"DNSResolverAlternateServers\":[" + list.joinToString(",") { "\"$it\"" } + "]}\n")
+        Engine.log("Psiphon DNS servers: " + list.joinToString(", "))
+        f
+    } catch (e: Exception) {
+        Engine.log("Could not write the Psiphon DNS config: ${e.message}")
+        null
+    }
+
+    /** IPv4 DNS servers of the phone's real (non-VPN) networks, the active one first. */
+    private fun systemDns(ctx: Context): List<String> = try {
+        val cm = (ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)
+        val active = cm?.let { Compat.activeNetwork(it) }
+        val nets = (cm?.allNetworks ?: emptyArray()).sortedByDescending { it == active }
+        nets.filter { n ->
+            cm?.getNetworkCapabilities(n)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true
+        }.flatMap { n ->
+            cm?.getLinkProperties(n)?.dnsServers.orEmpty().filterIsInstance<Inet4Address>().mapNotNull { it.hostAddress }
+        }.distinct()
+    } catch (_: Exception) {
+        emptyList()
     }
 
     /** Splits a command line the way a shell would for simple cases: spaces separate, quotes group. */

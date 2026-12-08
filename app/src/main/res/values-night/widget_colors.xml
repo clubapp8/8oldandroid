@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="widget_bg">#FF131A2B</color>
+    <color name="widget_text">#FFE8EAF6</color>
+    <color name="widget_sub">#FFA9B1CC</color>
+    <color name="widget_bar">#FF8D9BFF</color>
+    <color name="widget_bar_today">#FF3DDBC4</color>
+    <color name="widget_bar_empty">#33A9B1CC</color>
+    <color name="widget_btn_on">#FF3DDBC4</color>
+    <color name="widget_btn_on_text">#FF06241F</color>
+    <color name="widget_btn_off">#FFE5484D</color>
+    <color name="widget_btn_off_text">#FFFFFFFF</color>
+    <color name="widget_mini_red">#FFE5484D</color>
+    <color name="widget_mini_green">#FF2FD07A</color>
+    <color name="widget_mini_amber">#FFF5A524</color>
+</resources>

@@ -10,10 +10,10 @@ android {
 
     defaultConfig {
         applicationId = "app.vpn8"
-        minSdk = 26
+        minSdk = 21
         targetSdk = 35
-        versionCode = 29
-        versionName = "3.8"
+        versionCode = 92
+        versionName = "8.8"
     }
 
     val ksPath = System.getenv("KEYSTORE_FILE")
@@ -24,6 +24,10 @@ android {
                 storePassword = System.getenv("KEYSTORE_PASSWORD")
                 keyAlias = System.getenv("KEY_ALIAS")
                 keyPassword = System.getenv("KEY_PASSWORD")
+                // v1 + v2 + v3: widest compatibility across OEM installers.
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }
@@ -33,8 +37,9 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // Falls back to the debug key when no release keystore is provided.
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            // Never fall back to the debug key: a debug-signed APK is flagged by Play Protect
+            // and cannot update an installed build ("App not installed").
+            signingConfigs.findByName("release")?.let { signingConfig = it }
         }
     }
 
@@ -67,6 +72,14 @@ android {
     }
 }
 
+// Refuse to produce a release APK without the real keystore.
+gradle.taskGraph.whenReady {
+    val wantsRelease = allTasks.any { it.name.contains("Release", ignoreCase = true) && it.name.startsWith("assemble") }
+    if (wantsRelease && System.getenv("KEYSTORE_FILE") == null) {
+        throw GradleException("KEYSTORE_FILE is not set: release APKs must be signed with the permanent release key.")
+    }
+}
+
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.compose.ui:ui")
@@ -75,6 +88,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    // ProxyController: the browser sign-in page reaches Mozilla through the Firefox core's helper proxy.
+    implementation("androidx.webkit:webkit:1.12.1")
     // sing-box (libbox), built by the "libbox" job of the GitHub workflow into app/libs/libbox.aar.
     implementation(files("libs/libbox.aar"))
 }
