@@ -2,7 +2,7 @@
 <resources>
     <string name="app_name" translatable="false">8 VPN</string>
     <!-- Name under the launcher icon, in the widget list and on the quick tile: marks this build as the Android 5+ one. -->
-    <string name="launcher_name" translatable="false">8 VPN Old Version</string>
+    <string name="launcher_name" translatable="false">8 VPN</string>
     <string name="core_aether" translatable="false">Aether</string>
     <string name="core_psiphon" translatable="false">Psiphon</string>
     <string name="core_tor" translatable="false">Tor</string>
