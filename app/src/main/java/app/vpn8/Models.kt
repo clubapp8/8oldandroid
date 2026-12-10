@@ -93,7 +93,7 @@ data class Settings(
     val fxTransport: String = "h2",    // "h2" (HTTP/2) or "h3" (HTTP/3, QUIC)
     val fxIpVersion: String = "auto",  // IP version used to reach Mozilla: auto, ipv4 or ipv6
     val fxFallback: Boolean = true,    // Firefox alone cannot reach Mozilla: try again through Aether
-    val sniMode: String = "custom",    // MASQUE server name: "auto" (core picks the best), "base" (www.cloudflare.com) or "custom"
+    val sniMode: String = "auto",      // MASQUE server name: "auto" (core picks the best), "base" (www.cloudflare.com) or "custom"
     val sniList: String = "chatgpt.com", // custom mode: any number of names, one per line (or comma separated)
     val fxPingFails: Int = 5,          // Firefox routes only: failed probes in a row before the link counts as dead
     val fxAlertPercent: Int = 90,      // alert when an account has used this share of its data (0 = alerts off)
@@ -281,6 +281,42 @@ object SettingsStore {
                 save(next)
             }
             prefs.edit().putInt("schema", 16).apply()
+        }
+        if (prefs.getInt("schema", 0) < 17) {
+            // 8.9: the MASQUE server name is back to auto (the 8.9 core tests several names and keeps the
+            // best one, so networks that cut chatgpt.com still connect). Only the old default (custom with
+            // chatgpt.com alone) is moved; base, or a custom list the person made, stays.
+            val cur = _flow.value
+            if (cur.sniMode == "custom" && Sni.names(cur.sniList) == listOf("chatgpt.com")) {
+                val next = cur.copy(sniMode = Settings().sniMode)
+                _flow.value = next
+                save(next)
+            }
+            prefs.edit().putInt("schema", 17).apply()
+        }
+        if (prefs.getInt("schema", 0) < 18) {
+            // Every install and every update puts the MASQUE server name on auto, whatever it was before
+            // (custom list or base). The custom list text is kept, so choosing custom again still shows it.
+            val cur = _flow.value
+            if (cur.sniMode != "auto") {
+                val next = cur.copy(sniMode = "auto")
+                _flow.value = next
+                save(next)
+            }
+            prefs.edit().putInt("schema", 18).apply()
+        }
+        if (prefs.getInt("schema", 0) < 19) {
+            // 8.10: every install and every update starts from the base mode: MASQUE over HTTP/2 with the
+            // server name on auto. The "SNI custom" button on the main screen switches it to custom by hand
+            // (for Wi-Fi / ADSL lines where only a custom name connects).
+            // The custom list is set back to chatgpt.com alone: with more names ADSL lines no longer connect.
+            val cur = _flow.value
+            val next = cur.copy(protocol = Protocol.MASQUE, carrier = "h2", sniMode = "auto", sniList = Settings().sniList)
+            if (next != cur) {
+                _flow.value = next
+                save(next)
+            }
+            prefs.edit().putInt("schema", 19).apply()
         }
     }
 

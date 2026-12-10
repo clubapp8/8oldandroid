@@ -160,7 +160,7 @@ object ArgBuilder {
 
     /** IPv4 DNS servers of the phone's real (non-VPN) networks, the active one first. */
     private fun systemDns(ctx: Context): List<String> = try {
-        val cm = (ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)
+        val cm = Compat.svc(ctx, ConnectivityManager::class.java)
         val active = cm?.let { Compat.activeNetwork(it) }
         val nets = (cm?.allNetworks ?: emptyArray()).sortedByDescending { it == active }
         nets.filter { n ->

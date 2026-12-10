@@ -1,6 +1,7 @@
 package app.vpn8
 
 import android.app.Notification
+import androidx.core.app.NotificationCompat
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -160,24 +161,17 @@ object FxAlerts {
     private const val SWITCH_ID = 9
 
     private fun nm(ctx: Context): NotificationManager {
-        val m = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (android.os.Build.VERSION.SDK_INT >= 26) {
-            m.createNotificationChannel(
-                NotificationChannel(CHANNEL, ctx.getString(R.string.notif_channel_alerts), NotificationManager.IMPORTANCE_DEFAULT)
-            )
-        }
-        return m
+        Compat.ensureChannel(ctx, CHANNEL, ctx.getString(R.string.notif_channel_alerts), NotificationManager.IMPORTANCE_DEFAULT)
+        return Compat.svc(ctx, NotificationManager::class.java)!!
     }
 
-    private fun builder(ctx: Context, title: String, text: String): Notification.Builder {
-        val open = PendingIntent.getActivity(ctx, 2, Intent(ctx, MainActivity::class.java), Compat.immutable())
-        @Suppress("DEPRECATION")
-        val nb = if (android.os.Build.VERSION.SDK_INT >= 26) Notification.Builder(ctx, CHANNEL) else Notification.Builder(ctx)
-        return nb
+    private fun builder(ctx: Context, title: String, text: String): NotificationCompat.Builder {
+        val open = PendingIntent.getActivity(ctx, 2, Intent(ctx, MainActivity::class.java), Compat.IMMUTABLE)
+        return NotificationCompat.Builder(ctx, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat)
             .setContentTitle(title)
             .setContentText(text)
-            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(open)
             .setAutoCancel(true)
     }

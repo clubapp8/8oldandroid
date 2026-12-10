@@ -60,7 +60,7 @@ class VpnWidgetMini : AppWidgetProvider() {
             }
             rv.setTextColor(R.id.w_mark, Compat.color(ctx, color))
 
-            val flags = Compat.immutable() or PendingIntent.FLAG_UPDATE_CURRENT
+            val flags = Compat.IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             rv.setOnClickPendingIntent(
                 R.id.widget_root,
                 PendingIntent.getActivity(ctx, 15, Intent(ctx, MainActivity::class.java), flags)

@@ -63,7 +63,7 @@ class VpnWidgetSmall : AppWidgetProvider() {
             rv.setInt(R.id.w_toggle, "setBackgroundResource", if (on) R.drawable.widget_btn_on else R.drawable.widget_btn_off)
             rv.setTextColor(R.id.w_toggle, Compat.color(ctx, if (on) R.color.widget_btn_on_text else R.color.widget_btn_off_text))
 
-            val flags = Compat.immutable() or PendingIntent.FLAG_UPDATE_CURRENT
+            val flags = Compat.IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             rv.setOnClickPendingIntent(
                 R.id.w_toggle,
                 PendingIntent.getActivity(ctx, 12, Intent(ctx, ToggleActivity::class.java).setAction(ToggleActivity.ACTION), flags)

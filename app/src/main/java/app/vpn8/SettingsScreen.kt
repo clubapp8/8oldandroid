@@ -98,8 +98,8 @@ fun SettingsScreen(
                 SwitchRow(stringResource(R.string.auto_start), s.autoStart) { v -> up { it.copy(autoStart = v) } }
                 ActionRow(Ico.BOLT, stringResource(R.string.tile_add)) {
                     if (Build.VERSION.SDK_INT >= 33) {
-                        val sb = ctx.getSystemService(android.app.StatusBarManager::class.java)
-                        sb.requestAddTileService(
+                        val sb = Compat.svc(ctx, android.app.StatusBarManager::class.java)
+                        sb?.requestAddTileService(
                             android.content.ComponentName(ctx, QsTile::class.java),
                             ctx.getString(R.string.app_name),
                             android.graphics.drawable.Icon.createWithResource(ctx, R.drawable.ic_stat),
@@ -110,8 +110,8 @@ fun SettingsScreen(
                     }
                 }
                 SwitchRow(stringResource(R.string.keep_awake), s.keepAwake) { v -> up { it.copy(keepAwake = v) } }
-                val batteryOk = Build.VERSION.SDK_INT < 23 ||
-                    (ctx.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).isIgnoringBatteryOptimizations(ctx.packageName)
+                val batteryOk = Build.VERSION.SDK_INT < 23 || // Android 5: no Doze, nothing to exempt
+                    Compat.svc(ctx, android.os.PowerManager::class.java)?.isIgnoringBatteryOptimizations(ctx.packageName) == true
                 ActionRow(Ico.BOLT, stringResource(if (batteryOk) R.string.battery_row_ok else R.string.battery_row_ask)) {
                     if (batteryOk) {
                         Toast.makeText(ctx, ctx.getString(R.string.battery_already), Toast.LENGTH_SHORT).show()

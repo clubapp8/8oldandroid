@@ -44,7 +44,7 @@ class QsTile : TileService() {
 
     private fun render(p: Phase, paused: Boolean) {
         val t = qsTile ?: return
-        t.label = getString(R.string.app_name)
+        t.label = getString(R.string.launcher_name)
         t.icon = Icon.createWithResource(this, R.drawable.ic_stat)
         val (state, text) = when (p) {
             Phase.IDLE -> Tile.STATE_INACTIVE to R.string.disconnected
@@ -86,7 +86,7 @@ class QsTile : TileService() {
         val i = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (Build.VERSION.SDK_INT >= 34) {
             startActivityAndCollapse(
-                PendingIntent.getActivity(this, 0, i, Compat.immutable() or PendingIntent.FLAG_UPDATE_CURRENT)
+                PendingIntent.getActivity(this, 0, i, Compat.IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             )
         } else {
             startActivityAndCollapse(i)

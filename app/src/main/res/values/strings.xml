@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name" translatable="false">8 VPN</string>
+    <!-- Name under the launcher icon, in the widget list and on the quick tile: marks this build as the Android 5+ one. -->
+    <string name="launcher_name" translatable="false">8 VPN Old Version</string>
     <string name="core_aether" translatable="false">Aether</string>
     <string name="core_psiphon" translatable="false">Psiphon</string>
     <string name="core_tor" translatable="false">Tor</string>
@@ -351,6 +353,8 @@
     <string name="widget_description_mini">Tiny: red when off, green when connected. Make it bigger for a connect button</string>
     <string name="widget_week">Last 7 days · %1$s</string>
     <string name="sni_mode">SNI (server name of the MASQUE handshake)</string>
+    <string name="sni_custom_btn">SNI custom</string>
+    <string name="sni_custom_off_note">Off: the SNI is automatic. Turn it on for Wi-Fi or ADSL lines that connect only with a custom name.</string>
     <string name="sni_auto">Auto</string>
     <string name="sni_base">Base</string>
     <string name="sni_custom">Custom</string>
@@ -362,4 +366,6 @@
     <string name="sni_many_note">%1$d names: the core tests them against a gateway when connecting and uses the fastest one that passes. Put the best ones first; only a few are tested in the short test time.</string>
     <string name="sni_base_note">Always www.cloudflare.com, the fixed name of the older versions.</string>
     <string name="sni_auto_note">The core tests its own list of names and uses the best one that passes (works on networks that block www.cloudflare.com).</string>
+    <string name="ok">OK</string>
+    <string name="fx_error_title">Firefox account error</string>
 </resources>

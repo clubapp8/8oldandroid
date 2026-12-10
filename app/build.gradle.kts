@@ -10,10 +10,11 @@ android {
 
     defaultConfig {
         applicationId = "app.vpn8"
+        // Android 5.0 (API 21) and newer: this build is the "old version" of 8 VPN.
         minSdk = 21
         targetSdk = 35
-        versionCode = 92
-        versionName = "8.8"
+        versionCode = 93
+        versionName = "8.10"
     }
 
     val ksPath = System.getenv("KEYSTORE_FILE")

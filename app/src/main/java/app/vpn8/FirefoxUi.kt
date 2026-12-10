@@ -95,10 +95,12 @@ fun FxServerFields(s: Settings, enabled: Boolean) {
             )
         )
     }
-    if (s.fxMode == "pick") FxLocationButton(s, enabled) { dialog = true }
+    // Always visible right under Auto / Fast / Choose (like the Psiphon region row): tapping it opens the
+    // list, and picking a location switches the mode to "Choose" by itself (see onPick below).
+    FxLocationButton(s, enabled) { dialog = true }
     if (dialog) {
         FxLocationDialog(
-            current = s.fxCountry,
+            current = if (s.fxMode == "pick") s.fxCountry else "",
             onPick = { cc -> up { it.copy(fxMode = "pick", fxCountry = cc) }; dialog = false },
             onDismiss = { dialog = false }
         )
@@ -108,7 +110,8 @@ fun FxServerFields(s: Settings, enabled: Boolean) {
 @Composable
 private fun FxLocationButton(s: Settings, enabled: Boolean, onClick: () -> Unit) {
     val c = MaterialTheme.colorScheme
-    val has = s.fxCountry.length == 2
+    // Only a location that is really in use (mode "Choose") is shown as picked; with Auto / Fast the row is a prompt.
+    val has = s.fxMode == "pick" && s.fxCountry.length == 2
     val text = if (has) PsiphonRegions.name(s.fxCountry, s.language) + "  (${s.fxCountry.uppercase()})" else stringResource(R.string.fx_pick_location)
     Field(stringResource(R.string.fx_location)) {
         Row(
@@ -294,6 +297,10 @@ fun FxAccountScreen(back: () -> Unit) {
     var workingId by remember { mutableStateOf<String?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
     var noticeError by remember { mutableStateOf(false) }
+    // Every error opens as a floating window in the middle of the screen (like a system message) with an OK
+    // button, so it cannot be missed (a red line at the top of a long page was out of sight).
+    var errorDialog by remember { mutableStateOf<String?>(null) }
+    var flowTick by remember { mutableStateOf(0) }
 
     // Backup and restore.
     var backupBusy by remember { mutableStateOf(false) }
@@ -307,8 +314,14 @@ fun FxAccountScreen(back: () -> Unit) {
     var importPeek by remember { mutableStateOf<FirefoxCore.BackupPeek?>(null) }
 
     fun say(text: String, error: Boolean = false) {
-        notice = text
-        noticeError = error
+        if (error) {
+            notice = null
+            noticeError = false
+            errorDialog = text
+        } else {
+            notice = text
+            noticeError = false
+        }
     }
     fun coreFailedText() = ctx.getString(R.string.fx_core_failed)
 
@@ -357,6 +370,13 @@ fun FxAccountScreen(back: () -> Unit) {
             if (n.finished || n.waitsForPerson) break
         }
     }
+    // A sign-in that failed, or a step that was answered wrongly: tell it in the floating window.
+    LaunchedEffect(flowTick, flow?.id, flow?.step, flow?.error) {
+        val f = flow ?: return@LaunchedEffect
+        if (f.step != "cancelled" && (f.step == "failed" || f.error.isNotBlank())) {
+            errorDialog = fxErrorText(ctx, f)
+        }
+    }
     LaunchedEffect(flow?.step) {
         if (flow?.step == "done") {
             password = ""
@@ -374,6 +394,7 @@ fun FxAccountScreen(back: () -> Unit) {
         scope.launch {
             val r = Fx.withApi(ctx) { it.signInStart(email.trim(), password) }
             flow = r ?: FxSignIn("", "failed", "", coreFailedText(), "", "")
+            flowTick++
             busy = false
         }
     }
@@ -398,6 +419,7 @@ fun FxAccountScreen(back: () -> Unit) {
                 }
             }
             if (r != null) flow = r
+            flowTick++
             answer = ""
             busy = false
         }
@@ -431,6 +453,7 @@ fun FxAccountScreen(back: () -> Unit) {
             } else {
                 flow = r
             }
+            flowTick++
         }
     }
 
@@ -728,6 +751,17 @@ fun FxAccountScreen(back: () -> Unit) {
             }
             Spacer(Modifier.height(24.dp))
         }
+    }
+
+    errorDialog?.let { msg ->
+        AlertDialog(
+            onDismissRequest = { errorDialog = null },
+            shape = RoundedCornerShape(28.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            title = { Text(stringResource(R.string.fx_error_title), fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error) },
+            text = { Text(msg) },
+            confirmButton = { TextButton(onClick = { errorDialog = null }) { Text(stringResource(R.string.ok)) } }
+        )
     }
 
     confirmRemove?.let { a ->

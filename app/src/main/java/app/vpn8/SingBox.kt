@@ -177,11 +177,11 @@ object SingBox {
         private val tun: ParcelFileDescriptor,
         private val protectFd: (Int) -> Boolean,
     ) : PlatformInterface {
-        private val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        private val cm = Compat.svc(ctx, ConnectivityManager::class.java)!!
         private var callback: ConnectivityManager.NetworkCallback? = null
 
         fun release() {
-            callback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
+            callback?.let { runCatching { Compat.unregisterNetworkCallback(cm, it) } }
             callback = null
         }
 
@@ -216,7 +216,7 @@ object SingBox {
                 }
             }
             callback = cb
-            runCatching { Compat.registerDefault(cm, cb) }
+            runCatching { Compat.registerDefaultNetworkCallback(cm, cb) }
         }
 
         private fun report(network: Network, listener: InterfaceUpdateListener) {

@@ -55,7 +55,7 @@ object VpnShortcuts {
     @Volatile private var lastKey = ""
 
     fun update(ctx: Context) {
-        if (android.os.Build.VERSION.SDK_INT < 25) return // dynamic shortcuts need Android 7.1+
+        if (android.os.Build.VERSION.SDK_INT < 25) return // dynamic shortcuts exist from Android 7.1
         val app = ctx.applicationContext
         SettingsStore.init(app)
         val phase = Engine.status.value.phase
@@ -75,7 +75,7 @@ object VpnShortcuts {
             .setIcon(Icon.createWithResource(app, icon))
             .setIntent(intent)
             .build()
-        val done = runCatching { app.getSystemService(ShortcutManager::class.java)?.setDynamicShortcuts(listOf(info)) }
+        val done = runCatching { Compat.svc(app, ShortcutManager::class.java)?.setDynamicShortcuts(listOf(info)) }
         if (done.isSuccess) lastKey = key
     }
 }

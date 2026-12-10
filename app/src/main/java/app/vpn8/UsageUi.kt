@@ -54,7 +54,7 @@ fun FxUsageCard(accounts: List<FxAccountInfo>) {
     val days = remember(id, range, accounts) { FxUsage.daily(ctx, id, range) }
     val peak = days.maxOfOrNull { it.bytes } ?: 0L
     val total = days.sumOf { it.bytes }
-    val locale = remember { Compat.primaryLocale(ctx.resources.configuration) }
+    val locale = remember { ctx.resources.configuration.locales[0] ?: Locale.getDefault() }
 
     AppCard {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {

@@ -417,13 +417,7 @@ object FxBackupCrypto {
     fun isZip(b: ByteArray): Boolean = b.size > 4 && b[0] == 'P'.code.toByte() && b[1] == 'K'.code.toByte()
 
     private fun key(password: String, salt: ByteArray): SecretKeySpec {
-        val spec = PBEKeySpec(password.toCharArray(), salt, ROUNDS, 256)
-        try {
-            val bytes = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
-            return SecretKeySpec(bytes, "AES")
-        } finally {
-            spec.clearPassword()
-        }
+        return SecretKeySpec(Compat.pbkdf2Sha256(password, salt, ROUNDS, 256), "AES")
     }
 
     fun encrypt(plain: ByteArray, password: String): ByteArray {

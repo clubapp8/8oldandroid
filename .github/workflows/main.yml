@@ -1,4 +1,4 @@
-name: Build APKs
+name: Build APKs (old version, Android 5+)
 
 on:
   push:
@@ -8,7 +8,7 @@ on:
     inputs:
       aether_repo:
         description: "Aether repository (use your own fork if you changed the core)"
-        default: "clubapp8/Aether"
+        default: "clubapp8/8_Aether"
       aether_ref:
         description: "Aether tag, branch or full commit hash"
         default: "main"
@@ -26,8 +26,10 @@ permissions:
   contents: write
 
 env:
+  # Lowest Android API level the native code is built for: 21 = Android 5.0. Keep it equal to minSdk in app/build.gradle.kts.
+  MIN_API: "21"
   # Upstream refs. Change them here if you want other versions.
-  AETHER_REPO: ${{ inputs.aether_repo || 'clubapp8/Aether' }}
+  AETHER_REPO: ${{ inputs.aether_repo || 'clubapp8/8_Aether' }}
   AETHER_REF: ${{ inputs.aether_ref || 'main' }}
   HEV_REF: 2.19.0
   SINGBOX_REF: ${{ inputs.singbox_ref || 'v1.13.21' }}
@@ -92,7 +94,7 @@ jobs:
         run: |
           under=$(echo "${{ matrix.target }}" | tr '-' '_')
           export "BORING_BSSL_RUST_CPPLIB_${under}=static:-bundle=c++"
-          cargo ndk -t ${{ matrix.abi }} --platform 21 build --release --features tor
+          cargo ndk -t ${{ matrix.abi }} --platform "$MIN_API" build --release --features tor
           bin="target/${{ matrix.target }}/release/aether"
           needed=$(readelf -d "$bin" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
           echo "aether NEEDED: $needed"
@@ -111,7 +113,7 @@ jobs:
             APP_BUILD_SCRIPT="$PWD/Android.mk" \
             NDK_APPLICATION_MK="$PWD/Application.mk" \
             APP_ABI=${{ matrix.abi }} \
-            APP_PLATFORM=android-21 \
+            APP_PLATFORM="android-$MIN_API" \
             NDK_LIBS_OUT="$PWD/libs" \
             NDK_OUT="$PWD/obj" \
             -j"$(nproc)"
@@ -216,7 +218,8 @@ jobs:
           java-version: "17"
 
       # Same gomobile fork, flags and Java package as sing-box's own Android build
-      # (cmd/internal/build_libbox), with only the features this app needs:
+      # (cmd/internal/build_libbox), with only the features this app needs.
+      # -androidapi 21 is the level of sing-box's own "legacy" Android 5 build (libbox-legacy.aar):
       # the gVisor TUN stack and the Clash API that libbox's service always creates (no Tailscale, no Naive).
       # arm + arm64 cover the APKs that are published.
       - name: Build libbox.aar
@@ -231,7 +234,7 @@ jobs:
           gomobile bind -v \
             -o libbox.aar \
             -target android/arm,android/arm64 \
-            -androidapi 21 \
+            -androidapi "$MIN_API" \
             -javapkg=io.nekohasekai \
             -libname=box \
             -trimpath -buildvcs=false \
@@ -300,14 +303,15 @@ jobs:
           mkdir -p out
           cd app/build/outputs/apk/release
           ls -l
-          cp *armeabi-v7a*.apk ../../../../../out/8VPN-old-android-armeabi-v7a.apk
-          cp *arm64-v8a*.apk   ../../../../../out/8VPN-old-android-arm64-v8a.apk
-          cp *universal*.apk   ../../../../../out/8VPN-old-android-universal.apk
+          # "old-version" in the name: these APKs run on Android 5.0 and newer.
+          cp *armeabi-v7a*.apk ../../../../../out/8VPN-old-version-armeabi-v7a.apk
+          cp *arm64-v8a*.apk   ../../../../../out/8VPN-old-version-arm64-v8a.apk
+          cp *universal*.apk   ../../../../../out/8VPN-old-version-universal.apk
           ls -l ../../../../../out
 
       - uses: actions/upload-artifact@v4
         with:
-          name: 8VPN-old-android-apks
+          name: 8VPN-old-version-apks
           path: out/*.apk
           if-no-files-found: error
 

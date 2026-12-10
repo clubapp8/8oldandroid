@@ -317,6 +317,11 @@ fun HomeScreen(openSettings: () -> Unit, openLogs: () -> Unit, openFxAccount: ()
                     else Icon8(Ico.CHEVRON, c.onSurfaceVariant, 20.dp, Modifier.rotate(chevron))
                 }
                 if (!idle) Hint(stringResource(R.string.locked_hint))
+                // SNI custom: one switch under the options button. On = the MASQUE handshake uses the names below
+                // (default chatgpt.com), so Wi-Fi / ADSL lines that only connect with a custom name work at once.
+                if (s.route.family == Family.AETHER && (s.protocol == Protocol.MASQUE || s.protocol == Protocol.MIM)) {
+                    SniCustomQuick(s, idle)
+                }
                 // Connected: the options above are locked, but adding a Firefox account must stay possible
                 // (Mozilla is filtered on many networks, so the account is made while another core is on).
                 // It shows when Firefox is the route, or when the person taps the Firefox tab.
@@ -420,6 +425,36 @@ private fun FamilyPanel(fam: Family, s: Settings, enabled: Boolean, openFxAccoun
         }
     }
     if (regionDialog) RegionDialog(s.psiphonRegion, onPick = { cc -> up { it.copy(psiphonRegion = cc) }; regionDialog = false }) { regionDialog = false }
+}
+
+/** The "SNI custom" switch of the Home screen, with the name list that opens under it while it is on. */
+@Composable
+private fun SniCustomQuick(s: Settings, enabled: Boolean) {
+    val on = s.sniMode == "custom"
+    Column(Modifier.padding(horizontal = 2.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SwitchRow(stringResource(R.string.sni_custom_btn), on) { v ->
+            if (enabled) up {
+                // On with an empty or unusable list: start from the default name (chatgpt.com).
+                val list = if (v && Sni.names(it.sniList).isEmpty()) Settings().sniList else it.sniList
+                it.copy(sniMode = if (v) "custom" else "auto", sniList = list)
+            }
+        }
+        if (on) {
+            val bad = Sni.invalid(s.sniList)
+            val good = Sni.names(s.sniList)
+            TextRow(
+                stringResource(R.string.sni_list), s.sniList, stringResource(R.string.sni_list_hint),
+                singleLine = false, isError = bad.isNotEmpty() || good.isEmpty(),
+                minHeight = 80.dp, maxHeight = 180.dp
+            ) { v -> if (enabled) up { it.copy(sniList = v) } }
+            when {
+                good.isEmpty() -> Hint(stringResource(R.string.sni_empty), error = true)
+                bad.isNotEmpty() -> Hint(stringResource(R.string.sni_invalid, bad.joinToString(", ")), error = true)
+                good.size == 1 -> Hint(stringResource(R.string.sni_one_note))
+                else -> Hint(stringResource(R.string.sni_many_note, good.size))
+            }
+        } else Hint(stringResource(R.string.sni_custom_off_note))
+    }
 }
 
 /** Tor bridge choice on the Home screen, including custom bridges and the button for the Telegram bridge bot. */

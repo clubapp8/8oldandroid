@@ -1,6 +1,7 @@
 package app.vpn8
 
 import android.app.Notification
+import androidx.core.app.NotificationCompat
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -50,7 +51,9 @@ class TunnelService : VpnService() {
     private var hevOn = false
     private var t2sOn = false
     private var sbOn = false
-    private var foreground = false
+    @Volatile private var foreground = false
+    /** Serialises every notify / stopForeground so a late redraw cannot re-post the notification after it was removed. */
+    private val notifLock = Any()
     private var stopping = false
     @Volatile private var rescanRequested = false
     @Volatile private var networkChanged = false
@@ -69,18 +72,19 @@ class TunnelService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (Build.VERSION.SDK_INT >= 26) {
-            nm.createNotificationChannel(
-                NotificationChannel(CHANNEL, getString(R.string.notif_channel), NotificationManager.IMPORTANCE_LOW)
-            )
-        }
+        Compat.ensureChannel(this, CHANNEL, getString(R.string.notif_channel), NotificationManager.IMPORTANCE_LOW)
         // Status, pause and the Firefox data left all change what the notification, the widget and the
         // icon shortcut show: one collector redraws the three (StateFlow skips equal values).
         scope.launch {
             kotlinx.coroutines.flow.combine(Engine.status, Engine.paused, Engine.fxLeft, Engine.fxAccount) { _, _, _, _ -> 0 }
                 .collect {
-                    if (foreground) nm.notify(NOTIF_ID, notification(textFor(Engine.status.value)))
+                    synchronized(notifLock) {
+                        // Never redraw once the session is over: a notify() after stopForeground() would
+                        // leave a stale "Disconnected" notification that nothing removes.
+                        if (foreground && Engine.status.value.phase != Phase.IDLE) {
+                            nm.notify(NOTIF_ID, notification(textFor(Engine.status.value)))
+                        }
+                    }
                     VpnWidget.refresh(this@TunnelService)
                     VpnShortcuts.update(this@TunnelService)
                 }
@@ -108,6 +112,10 @@ class TunnelService : VpnService() {
     override fun onDestroy() {
         scope.cancel()
         teardownBlocking()
+        synchronized(notifLock) {
+            foreground = false
+            Compat.svc(this, NotificationManager::class.java)?.cancel(NOTIF_ID)
+        }
         super.onDestroy()
     }
 
@@ -125,6 +133,7 @@ class TunnelService : VpnService() {
         networkChanged = false
         psiSlot = 0
         fxChained = false
+        clearCacheIfNewNetwork()
         watchNetwork()
         job = scope.launch { run(s) }
     }
@@ -191,9 +200,11 @@ class TunnelService : VpnService() {
         Engine.status.value = Status(Phase.IDLE, error = error)
         VpnWidget.refresh(this)
         VpnShortcuts.update(this)
-        foreground = false
-        if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
-        else stopForeground(true)
+        synchronized(notifLock) {
+            foreground = false
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            Compat.svc(this, NotificationManager::class.java)?.cancel(NOTIF_ID)
+        }
         stopSelf()
     }
 
@@ -275,11 +286,15 @@ class TunnelService : VpnService() {
                 Engine.exitCountry.value = null
                 Engine.speedBps.value = null
                 if (networkChanged) {
-                    // Wi-Fi <-> mobile data (or a new Wi-Fi): the old sockets are dead, so reconnect at
-                    // once with quick reconnect instead of waiting for the pings to fail.
+                    // Wi-Fi <-> mobile data (or a new Wi-Fi / another SIM): the old sockets are dead,
+                    // and the gateway and server name that suited the old network may be a poor
+                    // (or blocked) choice on the new one, so reconnect at once with a fresh scan
+                    // and without the saved server name.
                     networkChanged = false
-                    Engine.log("Network changed: reconnecting right away")
+                    forceFresh = true
+                    Engine.log("Network changed: reconnecting right away with a fresh scan")
                     stopCore()
+                    clearAetherSniCache()
                     delay(s.retryMs())
                     continue
                 }
@@ -287,6 +302,7 @@ class TunnelService : VpnService() {
                     Engine.lastReason.value = getString(R.string.reason_rescan)
                     rescanRequested = false
                     forceFresh = true
+                    clearAetherSniCache()
                     Engine.log("Rescan requested: restarting the core with a fresh scan")
                     stopCore()
                     delay(1000)
@@ -374,7 +390,7 @@ class TunnelService : VpnService() {
 
     /** Waits (without burning connection attempts) until the phone has a real network again. */
     private suspend fun awaitNetwork() {
-        val cm = (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager) ?: return
+        val cm = Compat.svc(this, ConnectivityManager::class.java) ?: return
         var logged = false
         while (currentCoroutineContext().isActive && Compat.activeNetwork(cm) == null) {
             if (!logged) { Engine.log("No network. Waiting for it to come back"); logged = true }
@@ -666,7 +682,7 @@ class TunnelService : VpnService() {
      */
     private fun watchNetwork() {
         if (netCb != null) return
-        val cm = (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager) ?: return
+        val cm = Compat.svc(this, ConnectivityManager::class.java) ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 val prev = lastNet
@@ -678,14 +694,59 @@ class TunnelService : VpnService() {
                     Engine.lastReason.value = getString(R.string.reason_network)
                     Engine.log("Default network changed")
                     networkChanged = true
+                } else if (prev != null && prev != network) {
+                    // Still connecting (or paused) when the network changed: the saved gateway and server
+                    // name belong to the old network, so they are cleared here as well.
+                    clearAetherSniCache()
                 }
             }
         }
         try {
-            Compat.registerDefault(cm, cb)
+            Compat.registerDefaultNetworkCallback(cm, cb)
             netCb = cb
         } catch (e: Exception) {
             Engine.log("Network watcher unavailable: ${e.message}")
+        }
+    }
+
+    /**
+     * Forgets what the core saved for the old network: the last working gateway and the server name
+     * (SNI) that passed the test there (`aether-lastconn*.toml`, `aether-sni*.toml` in the core folder),
+     * so the next start scans and tests again instead of trusting a choice made on another network.
+     * Accounts, Psiphon and Tor data are not touched. The core never needs these files to exist.
+     */
+    private fun clearAetherSniCache() {
+        runCatching {
+            File(filesDir, "aether").listFiles()?.forEach {
+                if (it.isFile && (it.name.startsWith("aether-lastconn") || it.name.startsWith("aether-sni"))) it.delete()
+            }
+        }
+    }
+
+    /**
+     * A session that starts on a network other than the one of the previous session (new Wi-Fi, another
+     * SIM, Wi-Fi after mobile data) begins with that cache cleared. Same network: the cache is kept,
+     * so a quick reconnect still works.
+     */
+    private fun clearCacheIfNewNetwork() {
+        runCatching {
+            val cm = Compat.svc(this, ConnectivityManager::class.java) ?: return
+            val net = Compat.activeNetwork(cm) ?: return
+            val caps = cm.getNetworkCapabilities(net)
+            val kind = when {
+                caps == null -> "?"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> "cell"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> "eth"
+                else -> "other"
+            }
+            val sig = "$kind:${Compat.networkId(net)}"
+            val sp = getSharedPreferences("net_state", MODE_PRIVATE)
+            if (sp.getString("last", null) != sig) {
+                clearAetherSniCache()
+                Engine.log("New network: saved gateway and server name cleared")
+            }
+            sp.edit().putString("last", sig).apply()
         }
     }
 
@@ -693,7 +754,7 @@ class TunnelService : VpnService() {
         val cb = netCb ?: return
         netCb = null
         lastNet = null
-        runCatching { (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.unregisterNetworkCallback(cb) }
+        runCatching { Compat.svc(this, ConnectivityManager::class.java)?.let { Compat.unregisterNetworkCallback(it, cb) } }
     }
 
     // -------------------------------------------------------------------- tun
@@ -991,7 +1052,7 @@ class TunnelService : VpnService() {
 
     private fun acquireWake(s: Settings) {
         if (!s.keepAwake) return
-        val pm = (getSystemService(Context.POWER_SERVICE) as PowerManager)
+        val pm = Compat.svc(this, PowerManager::class.java) ?: return
         wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "8vpn:core").apply {
             setReferenceCounted(false)
             acquire()
@@ -1018,18 +1079,17 @@ class TunnelService : VpnService() {
     }
 
     private fun notification(text: String): Notification {
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), Compat.immutable())
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), Compat.IMMUTABLE)
         val stop = PendingIntent.getService(
-            this, 1, Intent(this, TunnelService::class.java).setAction(ACTION_STOP), Compat.immutable()
+            this, 1, Intent(this, TunnelService::class.java).setAction(ACTION_STOP), Compat.IMMUTABLE
         )
         // Firefox VPN: the data left on the active account sits in the header line, so it shows collapsed.
         val left = Engine.fxLeft.value?.takeIf { Engine.status.value.phase == Phase.CONNECTED && SettingsStore.current.route.usesFirefox }
         val who = Engine.fxAccount.value?.let { FxUsage.shortName(it) }
-        @Suppress("DEPRECATION")
-        val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL) else Notification.Builder(this)
+        val b = NotificationCompat.Builder(this, CHANNEL)
         if (left != null) {
             b.setSubText(getString(R.string.fx_data_left, left))
-            b.setStyle(Notification.BigTextStyle().bigText(text + "\n" + (who?.let { "$it · " } ?: "") + getString(R.string.fx_data_left, left)))
+            b.setStyle(NotificationCompat.BigTextStyle().bigText(text + "\n" + (who?.let { "$it · " } ?: "") + getString(R.string.fx_data_left, left)))
         }
         return b
             .setSmallIcon(R.drawable.ic_stat)
@@ -1037,9 +1097,7 @@ class TunnelService : VpnService() {
             .setContentText(text)
             .setOngoing(true)
             .setContentIntent(open)
-            .addAction(
-                Notification.Action.Builder(R.drawable.ic_stat, getString(R.string.disconnect), stop).build()
-            )
+            .addAction(R.drawable.ic_stat, getString(R.string.disconnect), stop)
             .build()
     }
 
@@ -1073,8 +1131,7 @@ class TunnelService : VpnService() {
         }
 
         fun start(ctx: Context) {
-            val i = Intent(ctx, TunnelService::class.java)
-            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+            androidx.core.content.ContextCompat.startForegroundService(ctx, Intent(ctx, TunnelService::class.java))
         }
 
         fun stop(ctx: Context) {

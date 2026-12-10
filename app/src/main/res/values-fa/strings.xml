@@ -345,6 +345,8 @@
     <string name="widget_description_mini">خیلی کوچک: قرمز یعنی قطع، سبز یعنی وصل. بزرگش کنی دکمه‌ی اتصال میاد</string>
     <string name="widget_week">۷ روز اخیر · %1$s</string>
     <string name="sni_mode">SNI (نام سرور در دست‌دادن MASQUE)</string>
+    <string name="sni_custom_btn">SNI سفارشی</string>
+    <string name="sni_custom_off_note">خاموش: SNI خودکار است. برای وای‌فای یا ADSL که فقط با نام سفارشی وصل می‌شود، روشنش کنید.</string>
     <string name="sni_auto">خودکار</string>
     <string name="sni_base">پایه</string>
     <string name="sni_custom">سفارشی</string>
@@ -356,4 +358,6 @@
     <string name="sni_many_note">%1$d نام: هسته هنگام اتصال آن‌ها را روی یک گیت‌وی آزمایش می‌کند و سریع‌ترینِ قابل‌عبور را برمی‌دارد. بهترین‌ها را اول بگذارید؛ در زمان کوتاه آزمایش فقط چند نام اول بررسی می‌شود.</string>
     <string name="sni_base_note">همیشه www.cloudflare.com، همان نام ثابت نسخه‌های قدیمی.</string>
     <string name="sni_auto_note">هسته فهرست نام‌های خودش را آزمایش می‌کند و بهترینِ قابل‌عبور را برمی‌دارد (روی شبکه‌هایی که www.cloudflare.com را می‌بندند کار می‌کند).</string>
+    <string name="ok">باشه</string>
+    <string name="fx_error_title">خطای اکانت فایرفاکس</string>
 </resources>
