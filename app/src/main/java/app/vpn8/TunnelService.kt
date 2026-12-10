@@ -82,7 +82,8 @@ class TunnelService : VpnService() {
                         // Never redraw once the session is over: a notify() after stopForeground() would
                         // leave a stale "Disconnected" notification that nothing removes.
                         if (foreground && Engine.status.value.phase != Phase.IDLE) {
-                            nm.notify(NOTIF_ID, notification(textFor(Engine.status.value)))
+                            Compat.svc(this@TunnelService, NotificationManager::class.java)
+                                ?.notify(NOTIF_ID, notification(textFor(Engine.status.value)))
                         }
                     }
                     VpnWidget.refresh(this@TunnelService)
